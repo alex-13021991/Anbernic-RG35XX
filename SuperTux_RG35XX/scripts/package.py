@@ -35,15 +35,15 @@ for variant in (['en','ru'] if args.variant=='both' else [args.variant]):
         for name in ['COPYING','AUTHORS']:shutil.copy2(source/name,app/name)
         shutil.copy2(ROOT/'docs/INSTALL-RU.txt',app/'README-RU.txt')
         shutil.copy2(ROOT/'sources/provenance.json',app/'PROVENANCE.json')
-        (app/'VERSION').write_text(('0.2.2-ru' if variant=='ru' else '0.1.2-en')+'\n')
+        (app/'VERSION').write_text(('0.2.3-ru' if variant=='ru' else '0.1.2-en')+'\n')
         shutil.copy2(ROOT/'docs/INSTALL-RU.txt',stage/'УСТАНОВКА.txt')
-        filename='SuperTux_RG35XX_v0.2.2_RU.zip' if variant=='ru' else 'SuperTux_RG35XX_v0.1.2_EN.zip'
+        filename='SuperTux_RG35XX_v0.2.3_RU.zip' if variant=='ru' else 'SuperTux_RG35XX_v0.1.2_EN.zip'
         zip_tree(stage,args.out/filename)
-zip_tree(ROOT,args.out/'SuperTux_RG35XX_v0.2.2_sources-and-patches.zip','SuperTux_RG35XX')
+zip_tree(ROOT,args.out/'SuperTux_RG35XX_v0.2.3_sources-and-patches.zip','SuperTux_RG35XX')
 if args.variant=='both':
     enpath=args.out/'SuperTux_RG35XX_v0.1.2_EN.zip'
-    rupath=args.out/'SuperTux_RG35XX_v0.2.2_RU.zip'
-    delta=args.out/'SuperTux_RG35XX_v0.2.2_russifier.zip'
+    rupath=args.out/'SuperTux_RG35XX_v0.2.3_RU.zip'
+    delta=args.out/'SuperTux_RG35XX_v0.2.3_russifier.zip'
     with zipfile.ZipFile(enpath) as ez,zipfile.ZipFile(rupath) as rz:
         baseline={n:ez.read(n) for n in ez.namelist()}
         expected={n:rz.read(n) for n in rz.namelist()}
@@ -51,7 +51,7 @@ if args.variant=='both':
         with zipfile.ZipFile(delta,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as dz:
             for info in rz.infolist():
                 data=expected[info.filename]
-                if baseline.get(info.filename)!=data:dz.writestr(info,data)
+                if baseline.get(info.filename)!=data or info.filename in ('Roms/PORTS/SuperTux/launch.sh','Roms/PORTS/SuperTux/README-RU.txt','УСТАНОВКА.txt'):dz.writestr(info,data)
             dz.writestr('РУССИФИКАТОР.txt',(ROOT/'docs/LOCALIZATION-RU.md').read_bytes())
         with zipfile.ZipFile(delta) as dz:
             assert dz.testzip() is None

@@ -1,0 +1,18 @@
+{
+  "base_release": "0.2.2",
+  "package_release": "0.2.3",
+  "compilation": false,
+  "unchanged_binary_pak_preview_sha256": {
+    "ru": {
+      "Roms/PORTS/SuperTux/supertux": "2dfd3fd22993f71433b55d11d078f1ccc69052e0f19d55c6f0f1b312522a85a1",
+      "Roms/PORTS/SuperTux/data.pak": "5eedd7dfa89b652ee3524ab4f8202192352d79ca98de3ea63ca8e5fd97d3b0b5",
+      "Roms/PORTS/Imgs/SuperTux.png": "3babc217d57f379527e550875d9d42e42cf90fc3b3eda2b2d7ed1c8acab942eb"
+    },
+    "en": {
+      "Roms/PORTS/SuperTux/supertux": "af7f27edb77187fc4eed85977715f9c3d594515f3752d29059b8c8cb77c6472e",
+      "Roms/PORTS/SuperTux/data.pak": "81e0cb9e3ea280152d4c544073bfcf164d26dfb82d76a7d30ea13b49c10d8655",
+      "Roms/PORTS/Imgs/SuperTux.png": "3babc217d57f379527e550875d9d42e42cf90fc3b3eda2b2d7ed1c8acab942eb"
+    }
+  },
+  "russifier_overlay_verified": true
+}
