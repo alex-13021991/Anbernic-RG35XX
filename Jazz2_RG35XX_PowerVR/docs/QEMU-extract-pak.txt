@@ -1,0 +1,6 @@
+GameEventHandler::ExtractPakFile() ‡ Extracting files from "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-Prebaked.pak" to "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-pak-extracted"...
+GameEventHandler::ExtractPakFile() ‡ 0 files extracted successfully, 0 files failed with error
+nCine::Application::ShutdownCommon() ‡ IAppEventHandler::OnShutdown() invoked
+nCine::RenderResources::Dispose() ‡ Rendering resources disposed
+nCine::Application::ShutdownCommon() ‡ Application is shutting down
+nCine::ServiceLocator::UnregisterAll() ‡ Unregistering all services

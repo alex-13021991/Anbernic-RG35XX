@@ -1,0 +1,5 @@
+.work/
+dependencies/SDL2-PowerVR/
+dependencies/prefix/
+dependencies/build/
+__pycache__/

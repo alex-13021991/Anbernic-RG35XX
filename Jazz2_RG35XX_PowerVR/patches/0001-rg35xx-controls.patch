@@ -1,0 +1,48 @@
+--- a/Sources/Jazz2/Input/ControlScheme.cpp
++++ b/Sources/Jazz2/Input/ControlScheme.cpp
+@@ -34,8 +34,8 @@
+ 		constexpr ButtonName RunButton = ButtonName::Unknown;
+ 		constexpr ButtonName ChangeWeaponButton = ButtonName::RightBumper;
+ #else
+-		constexpr ButtonName FireButton = ButtonName::X;
+-		constexpr ButtonName RunButton = ButtonName::B;
++		constexpr ButtonName FireButton = ButtonName::B;
++		constexpr ButtonName RunButton = ButtonName::X;
+ 		constexpr ButtonName ChangeWeaponButton = ButtonName::Y;
+ #endif
+ #if defined(DEATH_TARGET_AMIGAOS)
+@@ -99,6 +99,7 @@
+ 		first[(std::int32_t)PlayerAction::Menu].Targets.push_back(CreateTarget(Keys::Escape));
+ #endif
+ 		first[(std::int32_t)PlayerAction::Menu].Targets.push_back(CreateTarget(0, ButtonName::Start));
++		first[(std::int32_t)PlayerAction::Menu].Targets.push_back(CreateTarget(0, ButtonName::Back));
+ #if defined(NCINE_HAS_KEYBOARD)
+ 		first[(std::int32_t)PlayerAction::Console].Targets.push_back(CreateTarget(Keys::Backquote));
+ 		first[(std::int32_t)PlayerAction::Console].Targets.push_back(CreateTarget(Keys::T));
+--- a/Sources/nCine/Input/JoyMappingDb.h
++++ b/Sources/nCine/Input/JoyMappingDb.h
+@@ -25,6 +25,7 @@
+ #endif
+ 
+ static const char* ControllerMappings[] = {
++	"1900b23d010000000100000000010000,RG35XX Gamepad,a:b0,b:b1,x:b2,y:b3,back:b7,start:b8,leftshoulder:b5,rightshoulder:b6,lefttrigger:a2,righttrigger:a5,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,",
+ 	// Additional nCine gamepad mappings
+ #if defined(SDL_PLATFORM_ANDROID)
+ 	"05000000791d000009000000cf7f3f00,NYKO PLAYPAD PRO,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,leftstick:b6,rightstick:b7,start:b8,back:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2",
+--- a/Sources/Jazz2/UI/Menu/RemapControlsSection.cpp
++++ b/Sources/Jazz2/UI/Menu/RemapControlsSection.cpp
+@@ -663,6 +663,14 @@
+ 			std::int32_t targetCount = (std::int32_t)mapping.Targets.size();
+ 			for (std::int32_t j = 0; j < targetCount; j++) {
+ 				if (mapping.Targets[j].Data == target.Data) {
++					const auto mainAction = [](PlayerAction a) {
++						return a == PlayerAction::Fire || a == PlayerAction::Jump || a == PlayerAction::Run || a == PlayerAction::ChangeWeapon;
++					};
++					auto& selected = ControlScheme::GetMappings(_playerIndex)[(std::int32_t)action];
++					if (ia != action && mainAction(action) && mainAction(ia) && _selectedColumn < selected.Targets.size()) {
++						mapping.Targets[j] = selected.Targets[_selectedColumn];
++						return false;
++					}
+ 					collidingAction = ia;
+ 					collidingAssignment = j;
+ 					return true;

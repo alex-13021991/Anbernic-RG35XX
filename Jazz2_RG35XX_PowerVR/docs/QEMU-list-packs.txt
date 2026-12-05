@@ -1,0 +1,14 @@
+Death::IO::FileStream::Open() ‡ File "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.log" opened
+Death::IO::FileStream::Open() ‡ File "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.log.gz" opened for write
+Death::IO::FileStream::Dispose() ‡ File "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.log.gz" closed
+Death::IO::FileStream::Dispose() ‡ File "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.log" closed
+Death::IO::FileStream::Open() ‡ File "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.log" opened for write
+nCine::I18n::LoadFromFile() ‡ Translation "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/package/Roms/PORTS/Jazz Jackrabbit 2 PowerVR/Content/Translations/ru.mo" loaded
+GameEventHandler::RunLevelPackCommands() ‡ 0 level packs installed
+nCine::Application::ShutdownCommon() ‡ IAppEventHandler::OnShutdown() invoked
+nCine::RenderResources::Dispose() ‡ Rendering resources disposed
+nCine::Application::ShutdownCommon() ‡ Application is shutting down
+nCine::ServiceLocator::UnregisterAll() ‡ Unregistering all services
+Death::IO::FileStream::Open() ‡ Failed to open file "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.config" with error 2 (No such file or directory)
+Death::IO::FileStream::Open() ‡ Failed to open file "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/qemu-saves/Jazz2.config.powervr" with error 2 (No such file or directory)
+Death::IO::FileStream::Open() ‡ Failed to open file "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/package/Roms/PORTS/Jazz Jackrabbit 2 PowerVR/Cache/Translations/ru.mo" with error 2 (No such file or directory)

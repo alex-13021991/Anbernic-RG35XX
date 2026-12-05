@@ -1,0 +1,33 @@
+--- a/Sources/nCine/Graphics/RHI/GL/GLDebug.h
++++ b/Sources/nCine/Graphics/RHI/GL/GLDebug.h
+@@ -40,7 +40,7 @@
+ // headers; the #ifndef guards make this a no-op wherever the GL/ES headers already provide them. (This avoids
+ // pulling <GLES3/gl32.h> into the header, which would define GL_ES_VERSION_3_2 mid-translation-unit and flip
+ // GL_ES_VERSION_3_2-gated declarations, e.g. GLBufferObject::TexBuffer.)
+-#if defined(RHI_GL_PROFILE_ES) && GL_ES_VERSION_3_0
++#if defined(RHI_GL_PROFILE_ES)
+ #	ifndef GL_BUFFER_KHR
+ #		define GL_BUFFER_KHR 0x82E0
+ #	endif
+@@ -62,6 +62,10 @@
+ #	ifndef GL_SAMPLER_KHR
+ #		define GL_SAMPLER_KHR 0x82E6
+ #	endif
++#endif
++
++#ifndef GL_TRANSFORM_FEEDBACK
++#define GL_TRANSFORM_FEEDBACK 0x8E22
+ #endif
+ 
+ namespace nCine::RHI::GL
+--- a/Sources/nCine/Graphics/RHI/GL/GLDebug.cpp
++++ b/Sources/nCine/Graphics/RHI/GL/GLDebug.cpp
+@@ -2,7 +2,7 @@
+ #include "../IRhiCapabilities.h"
+ #include "../../../Application.h"
+ 
+-#if !defined(DEATH_TARGET_ANDROID) && !defined(DEATH_TARGET_VITA) && defined(RHI_GL_PROFILE_ES) && defined(__linux__)
++#if !defined(DEATH_TARGET_ANDROID) && !defined(DEATH_TARGET_VITA) && defined(RHI_GL_PROFILE_ES) && !defined(RHI_GL_PROFILE_ES2) && defined(__linux__)
+ #	include <GLES3/gl32.h>
+ #endif
+ 

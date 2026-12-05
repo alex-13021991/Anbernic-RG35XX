@@ -1,0 +1,36 @@
+34 level(s) verified: 0 identical, 0 with the same content written differently, 0 different, 34 failed, 8 not in the native format
+30 tile set(s) verified: 30 identical, 0 with the same content written differently, 0 different, 0 failed, 0 not in the native format
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/flash/02_diam3.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/flash/06_medivo2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/flash/03_tube1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/flash/04_tube2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/flash/01_diam1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/flash/05_medivo1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/03_carrot1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/01_castle1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/bonus_labrat3.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/06_labrat2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/04_carrot1n.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/02_castle1n.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/prince/05_labrat1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/secretf/03_easter3.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/secretf/02_easter2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/secretf/01_easter1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/secretf/06_haunted3.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/secretf/08_town2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/secretf/05_haunted2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/share/03_share3.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/share/02_share2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/share/01_share1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/monk/06_damn2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/monk/02_jung2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/monk/03_hell.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/monk/01_jung1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/monk/05_damn.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/monk/04_hell2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/rescue/02_colon2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/rescue/05_beach.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/rescue/01_colon1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/rescue/03_psych1.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/rescue/06_beach2.j2l" cannot be read: The body is truncated
+Error: Level "/home/alex/RG35XX/Anbernic-RG35XX/Jazz2_RG35XX_PowerVR/.work/owner-content/Episodes/rescue/04_psych2.j2l" cannot be read: The body is truncated

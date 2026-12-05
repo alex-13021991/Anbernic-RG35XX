@@ -1,0 +1,16 @@
+--- a/cmake/ncine_imported_targets.cmake
++++ b/cmake/ncine_imported_targets.cmake
+@@ -806,11 +806,13 @@
+ 	if(OPENGLES2_FOUND)
+ 		add_library(EGL::EGL ${LIBRARY_LINKAGE} IMPORTED)
+ 		set_target_properties(EGL::EGL PROPERTIES
++			IMPORTED_NO_SONAME TRUE
+ 			IMPORTED_LOCATION "${EGL_LIBRARIES}"
+ 			INTERFACE_INCLUDE_DIRECTORIES "${EGL_INCLUDE_DIR}")
+ 
+ 		add_library(OpenGLES2::GLES2 ${LIBRARY_LINKAGE} IMPORTED)
+ 		set_target_properties(OpenGLES2::GLES2 PROPERTIES
++			IMPORTED_NO_SONAME TRUE
+ 			IMPORTED_LOCATION "${OPENGLES2_LIBRARIES}"
+ 			INTERFACE_INCLUDE_DIRECTORIES "${OPENGLES2_INCLUDE_DIR}")
+ 	endif()

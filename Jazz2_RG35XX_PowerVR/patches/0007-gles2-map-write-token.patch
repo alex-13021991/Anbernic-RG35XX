@@ -1,0 +1,18 @@
+--- a/Sources/nCine/Graphics/RHI/GL/GLEs2HeaderShims.h
++++ b/Sources/nCine/Graphics/RHI/GL/GLEs2HeaderShims.h
+@@ -120,3 +120,15 @@
+ #if !defined(GL_PROGRAM_BINARY_FORMATS)
+ #	define GL_PROGRAM_BINARY_FORMATS 0x87FF
+ #endif
++
++// ES2 uses buffer sub-data; this token is referenced only by a static ABI assertion.
++#ifndef GL_MAP_WRITE_BIT
++#define GL_MAP_WRITE_BIT 0x0002
++#endif
++
++#ifndef GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
++#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
++#endif
++#ifndef GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
++#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
++#endif

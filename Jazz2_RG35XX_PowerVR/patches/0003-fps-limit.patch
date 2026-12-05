@@ -1,0 +1,81 @@
+--- a/Sources/Jazz2/PreferencesCache.cpp
++++ b/Sources/Jazz2/PreferencesCache.cpp
+@@ -68,7 +68,7 @@
+ 	UnlockableEpisodes PreferencesCache::UnlockedEpisodes = UnlockableEpisodes::None;
+ 	RescaleMode PreferencesCache::ActiveRescaleMode = RescaleMode::None;
+ 	bool PreferencesCache::EnableFullscreen = false;
+-	std::int32_t PreferencesCache::MaxFps = PreferencesCache::UseVsync;
++	std::int32_t PreferencesCache::MaxFps = 60;
+ #if defined(WITH_PHYSICS_PROBE)
+ 	bool PreferencesCache::PhysicsProbe = false;
+ #endif
+@@ -1456,6 +1456,13 @@
+ 		}
+ #endif
+ 
++		{
++			auto options = fs::Open(String(_configPath + ".powervr"_s), FileAccess::Read);
++			if (options->IsValid() && options->GetSize() == 4) {
++				auto fps = options->ReadValueAsLE<std::int32_t>();
++				if (fps >= 30 && fps <= 60 && fps % 5 == 0) MaxFps = fps;
++			}
++		}
+ 		if (resetConfig) {
+ 			// Config file doesn't exist or reset is requested
+ 			FirstRun = true;
+@@ -1628,6 +1635,10 @@
+ 		DescribeNextMemoryCardFile("Jazz² Resurrection"_s, "Settings and progress"_s);
+ #endif
+ 
++		{
++			auto options = fs::Open(String(_configPath + ".powervr"_s), FileAccess::Write);
++			if (options->IsValid()) options->WriteValueAsLE<std::int32_t>(MaxFps);
++		}
+ 		auto so = fs::Open(_configPath, FileAccess::Write);
+ 		if (!so->IsValid()) {
+ 			return;
+--- a/Sources/nCine/Application.h
++++ b/Sources/nCine/Application.h
+@@ -144,6 +144,7 @@
+ 
+ 		/** @brief Returns the configuration used to initialize the application */
+ 		inline const AppConfiguration& GetAppConfiguration() const { return _appCfg; }
++		inline void SetFrameLimit(std::uint32_t fps) { _appCfg.FrameLimit = fps; }
+ 		/** @brief Returns the run-time rendering settings */
+ 		inline RenderingSettings& GetRenderingSettings() { return _renderingSettings; }
+ #if defined(WITH_IMGUI) || defined(DOXYGEN_GENERATING_OUTPUT)
+--- a/Sources/Jazz2/UI/Menu/GraphicsOptionsSection.cpp
++++ b/Sources/Jazz2/UI/Menu/GraphicsOptionsSection.cpp
+@@ -40,6 +40,21 @@
+ 		SetTitle(_("Graphics"));
+ 
+ 		auto list = std::make_unique<ScrollView>();
++		list->Add<ChoiceItem>(_("Frame Rate Limit"),
++			[]() -> StringView {
++				switch (PreferencesCache::MaxFps) {
++				case 30: return "30 FPS"_s; case 35: return "35 FPS"_s;
++				case 40: return "40 FPS"_s; case 45: return "45 FPS"_s;
++				case 50: return "50 FPS"_s; case 55: return "55 FPS"_s;
++				default: return "60 FPS"_s;
++				}
++			}, [this](std::int32_t direction) {
++				PreferencesCache::MaxFps = std::clamp(PreferencesCache::MaxFps + direction * 5, 30, 60);
++				// OWL VSync is the sole wait at the 60 FPS preset (~60.5 Hz LCD).
++				theApplication().GetGfxDevice().SetSwapInterval(PreferencesCache::MaxFps == 60 ? 1 : 0);
++				theApplication().SetFrameLimit(PreferencesCache::MaxFps == 60 ? 0 : PreferencesCache::MaxFps);
++				_isDirty = true;
++			});
+ 
+ #if defined(RHI_CAP_POSTPROCESSING) && !defined(DISABLE_RESCALE_SHADERS)
+ 		// The direct rendering tier has no rescale/antialiasing shader passes (the scene is rendered at the
+--- a/Sources/Main.cpp
++++ b/Sources/Main.cpp
+@@ -464,7 +464,7 @@
+ 		auto& resolver = ContentResolver::Get();
+ 		resolver.SetHeadless(true);
+ 	} else {
+-		if (PreferencesCache::MaxFps == PreferencesCache::UseVsync) {
++		if (PreferencesCache::MaxFps == PreferencesCache::UseVsync || PreferencesCache::MaxFps == 60) {
+ 			config.WithVSync = true;
+ 		} else {
+ 			config.WithVSync = false;

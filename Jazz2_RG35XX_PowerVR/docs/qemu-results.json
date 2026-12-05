@@ -1,0 +1,17 @@
+[
+  {
+    "check": "loader",
+    "exit_code": 0
+  },
+  {
+    "check": "list-packs",
+    "exit_code": 0
+  },
+  {
+    "check": "owner-pak-index-recognized",
+    "exit_code": 0,
+    "extracted_files": 0,
+    "hash_index": true,
+    "limitation": "Hash-indexed archive has no enumerable filenames; payload compatibility and rendering are not proven."
+  }
+]

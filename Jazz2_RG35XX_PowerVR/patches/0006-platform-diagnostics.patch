@@ -1,0 +1,25 @@
+--- a/Sources/nCine/Backends/SdlGfxDevice.cpp
++++ b/Sources/nCine/Backends/SdlGfxDevice.cpp
+@@ -609,6 +609,10 @@
+ #else
+ 		const int err = SDL_InitSubSystem(SDL_INIT_VIDEO);
+ 		FATAL_ASSERT_MSG(!err, "SDL_InitSubSystem(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
++		SDL_version linkedVersion;
++		SDL_GetVersion(&linkedVersion);
++		LOGI("RG35XX PowerVR port 2.1.8, engine 3.9.0, upstream 84c0623da820b29bd95c897bb1978251c6af02ae");
++		LOGI("SDL {}.{}.{}, video driver: {}", linkedVersion.major, linkedVersion.minor, linkedVersion.patch, SDL_GetCurrentVideoDriver());
+ #endif
+ 	}
+ 
+--- a/Sources/nCine/Graphics/RHI/GL/GLRhiCapabilities.cpp
++++ b/Sources/nCine/Graphics/RHI/GL/GLRhiCapabilities.cpp
+@@ -35,6 +35,9 @@
+ 		_infoStrings.vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+ 		_infoStrings.renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+ 		_infoStrings.apiVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
++		LOGI("GL_VENDOR: {}", _infoStrings.vendor);
++		LOGI("GL_RENDERER: {}", _infoStrings.renderer);
++		LOGI("GL_VERSION: {}", _infoStrings.apiVersion);
+ 		_infoStrings.shadingLanguageVersion = reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION));
+ 
+ 		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &_intValues[(std::int32_t)IntValues::MaxTextureSize]);

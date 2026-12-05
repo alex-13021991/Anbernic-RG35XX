@@ -1,0 +1,7 @@
+sources/jazz2-native/** -text
+*.sh text eol=lf
+*.patch text eol=lf
+*.zip binary
+*.gz binary
+*.xz binary
+*.bz2 binary

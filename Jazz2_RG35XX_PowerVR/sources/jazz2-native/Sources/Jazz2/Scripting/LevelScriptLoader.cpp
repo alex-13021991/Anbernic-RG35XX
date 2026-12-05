@@ -1,0 +1,2220 @@
+﻿#if defined(WITH_ANGELSCRIPT)
+
+#include "LevelScriptLoader.h"
+#include "Legacy/AnimationTables.h"
+#include "Legacy/Common.h"
+#include "Legacy/EventTranslator.h"
+#include "Legacy/ObjectHost.h"
+#include "Legacy/WorldCanvas.h"
+#include "RegisterMath.h"
+#include "RegisterRef.h"
+#include "RegisterString.h"
+#include "RegisterArray.h"
+#include "RegisterDictionary.h"
+#if defined(WITH_IMGUI)
+#	include "RegisterImGuiBindings.h"
+#endif
+#include "ScriptActorWrapper.h"
+#include "ScriptDebugger.h"
+#include "ScriptPlayerWrapper.h"
+
+#include "../ContentResolver.h"
+#include "../LevelHandler.h"
+#include "../PreferencesCache.h"
+#include "../Actors/ActorBase.h"
+#include "../Actors/Player.h"
+#include "../Compatibility/AnimSetMapping.h"
+#include "../Compatibility/EventConverter.h"
+#include "../Compatibility/JJ2Strings.h"
+#if defined(WITH_LEVEL_PACKS)
+#	include "../LevelPacks/LevelPackLibrary.h"
+#endif
+#if defined(WITH_MULTIPLAYER)
+#	include "../Multiplayer/MpLevelHandler.h"
+#endif
+#include "../Rendering/PlayerViewport.h"
+#include "../UI/HUD.h"
+#include "../UI/InGameConsole.h"
+
+#include "../../nCine/Application.h"
+#include "../../nCine/Base/FrameTimer.h"
+#include "../../nCine/Base/Random.h"
+#include "../../nCine/Graphics/RenderResources.h"
+#include "../../nCine/Graphics/Texture.h"
+#include "../../nCine/Graphics/Viewport.h"
+
+#include <Containers/StringUtils.h>
+
+#if defined(DEATH_TRACE)
+#	define AS_LOG_EXCEPTION(ctx)																						\
+		do {																											\
+			std::int32_t column = 0; const char* sectionName = nullptr;													\
+			std::int32_t line = ctx->GetExceptionLineNumber(&column, &sectionName);										\
+			__DEATH_TRACE(TraceLevel::Error, "AngelScript!", "An exception \"{}\" occurred in \"{}\" (called from \"{}:{}({})\")",	\
+				ctx->GetExceptionString(), ctx->GetExceptionFunction()->GetDeclaration(), sectionName, line, column);	\
+		} while (false)
+#else
+#	define AS_LOG_EXCEPTION(ctx) do {} while (false)
+#endif
+
+// Without namespace for shorter log messages
+static void asScript(String& msg)
+{
+	LOGI("{}", msg.data());
+#if defined(WITH_ANGELSCRIPT_DEBUGGER)
+	Jazz2::Scripting::ScriptDebugger::Output(msg);
+#endif
+}
+
+namespace Jazz2::Scripting
+{
+	// The pages of the help screen of JJ2+ a script changes in onHelp(), only kept, the game has no such screen
+	static constexpr StringView LegacyHelpPages = R"(
+namespace HELP {
+	enum Position { LEFT, RIGHT, FLOATLEFT, FLOATRIGHT }
+}
+class jjHELPPARAGRAPH {
+	string text;
+	STRING::Size textSize = STRING::SMALL;
+	STRING::Alignment textAlignment = STRING::LEFT;
+	const jjANIMFRAME@ image;
+	const jjANIMATION@ animation;
+	HELP::Position position = HELP::LEFT;
+	jjHELPPARAGRAPH() {}
+	jjHELPPARAGRAPH(const string &in text, STRING::Size textSize = STRING::SMALL, STRING::Alignment textAlignment = STRING::LEFT,
+		const jjANIMFRAME@ image = null, HELP::Position position = HELP::LEFT) {
+		this.text = text;
+		this.textSize = textSize;
+		this.textAlignment = textAlignment;
+		@this.image = image;
+		this.position = position;
+	}
+	jjHELPPARAGRAPH(const string &in text, const jjANIMATION@ image, STRING::Size textSize = STRING::SMALL,
+		STRING::Alignment textAlignment = STRING::LEFT, HELP::Position position = HELP::LEFT) {
+		this.text = text;
+		this.textSize = textSize;
+		this.textAlignment = textAlignment;
+		@this.animation = image;
+		this.position = position;
+	}
+}
+class jjHELPPAGE {
+	array<jjHELPPARAGRAPH> paragraphs;
+	string tags;
+	jjHELPPAGE() {}
+	jjHELPPAGE(const array<jjHELPPARAGRAPH> &in paragraphs, const string &in tags = "") {
+		this.paragraphs = paragraphs;
+		this.tags = tags;
+	}
+}
+)"_s;
+
+	// MLLE::Setup() of the include of weapons of MLLE, in place of it: the game already plays by the options of the weapons
+	// of the level (see Formats::WeaponsChunk), the weapons of the script are set up with a hook they share, and then the
+	// rest of what it sets up. The hook tells which sprites the weapons show on the screen, so the editor shows them too.
+	// The hook is there for any weapon the script names, the script calls it also if the options couldn't be read.
+	static constexpr StringView MlleWeaponsSetup = R"(
+namespace MLLE {
+	se::WeaponHook@ WeaponHook;
+
+	class _WeaponHook : se::DefaultWeaponHook {
+		_WeaponHook() { super(); }
+		_WeaponHook(uint8 packetID) { super(packetID); }
+		void setWeaponSprite(uint number, bool powerup, const ::jjANIMATION@ anim) override {
+			se::DefaultWeaponHook::setWeaponSprite(number, powerup, anim);
+			if (anim !is null)
+				_SetWeaponSprite(number, powerup, anim.firstFrame, anim.frameCount);
+		}
+	}
+
+	bool Setup(array<MLLEWeaponApply@> weapons) {
+		for (uint slot = 1; slot <= weapons.length && slot <= 9; ++slot) {
+			if (weapons[slot - 1] is null)
+				continue;
+			if (WeaponHook is null) {
+				int16 hookArgument = _GetWeaponHookArgument();
+				@WeaponHook = (hookArgument < 0 ? _WeaponHook() : _WeaponHook(uint8(hookArgument)));
+			}
+			jjSTREAM parameters;
+			if (_GetWeaponParams(slot, parameters))
+				weapons[slot - 1].Apply(slot, WeaponHook, parameters, _GetWeaponAmmoCrate(slot));
+		}
+		return Setup();
+	}
+}
+
+shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjSTREAM@ = null, uint8 = 0); }
+)"_s;
+
+	static float asFractionf(float v)
+	{
+		float intPart;
+		return modff(v, &intPart);
+	}
+
+	static std::int32_t asRandom()
+	{
+		return Random().Next();
+	}
+
+	static std::int32_t asRandom(std::int32_t max)
+	{
+		return Random().Fast(0, max);
+	}
+
+	static float asRandom(float min, float max)
+	{
+		return Random().FastFloat(min, max);
+	}
+
+	// The rest of the math add-on of AngelScript, which JJ2+ ships whole
+	static bool asCloseTo(float a, float b, float epsilon)
+	{
+		// The same relative test as the add-on, so a script compares exactly as it does in JJ2+
+		if (a == b) {
+			return true;
+		}
+		float diff = fabsf(a - b);
+		if ((a == 0.0f || b == 0.0f) && (diff < epsilon)) {
+			return true;
+		}
+		// The add-on divides in double precision (fabs of floats)
+		return (diff / (fabs(a) + fabs(b)) < epsilon);
+	}
+
+	static bool asCloseToDouble(double a, double b, double epsilon)
+	{
+		if (a == b) {
+			return true;
+		}
+		double diff = fabs(a - b);
+		if ((a == 0.0 || b == 0.0) && (diff < epsilon)) {
+			return true;
+		}
+		return (diff / (fabs(a) + fabs(b)) < epsilon);
+	}
+
+	static float asFloatFromIEEE(std::uint32_t raw)
+	{
+		float value;
+		std::memcpy(&value, &raw, sizeof(value));
+		return value;
+	}
+
+	static std::uint32_t asFloatToIEEE(float value)
+	{
+		std::uint32_t raw;
+		std::memcpy(&raw, &value, sizeof(raw));
+		return raw;
+	}
+
+	static double asDoubleFromIEEE(std::uint64_t raw)
+	{
+		double value;
+		std::memcpy(&value, &raw, sizeof(value));
+		return value;
+	}
+
+	static std::uint64_t asDoubleToIEEE(double value)
+	{
+		std::uint64_t raw;
+		std::memcpy(&raw, &value, sizeof(raw));
+		return raw;
+	}
+
+	LevelScriptLoader::LevelScriptLoader(LevelHandler* levelHandler)
+		: _levelHandler(levelHandler), _onLevelUpdate(nullptr), _onLevelUpdateLastFrame(-1), _onDrawAmmo(nullptr),
+			_onDrawHealth(nullptr), _onDrawLives(nullptr), _onDrawPlayerTimer(nullptr), _onDrawScore(nullptr), _onDrawGameModeHUD(nullptr),
+			_enabledCallbacks(NoInit, 256), _localPlayerHookDepth(0), _addingScriptObject(false), _nextFireSequence(0), _recordingDraws(nullptr), _recordsObjectDraws(false), _effectObject(nullptr), _particlesDrawPending(false), _levelLoadDone(false)
+	{
+	}
+
+	LevelScriptLoader::LevelScriptLoader(LevelHandler* levelHandler, StringView scriptPath, StringView scriptText)
+		: LevelScriptLoader(levelHandler)
+	{
+		_scriptPath = scriptPath;
+		if (!scriptText.empty()) {
+			_scriptText = scriptText;
+			_scriptTextPath = fs::GetAbsolutePath(scriptPath);
+		}
+		// jjDifficultyOrig, as jjDifficulty is when the level starts (scripts limit the speed of platforms by it)
+		switch (levelHandler->_difficulty) {
+			case GameDifficulty::Easy: DifficultyAtLevelStart = 0; break;
+			default: DifficultyAtLevelStart = 1; break;
+			case GameDifficulty::Hard: DifficultyAtLevelStart = 2; break;
+		}
+		DifficultyForNextLevel = DifficultyAtLevelStart;
+
+		// The IDs of the animation sets differ between the versions of the game (see Legacy::AnimationTables), and only
+		// 1.24 has Lori, so whether her sprites were converted tells which one it is
+		{
+			ContentResolver::SpriteSheet sheet;
+			versionTSF = ContentResolver::Get().ReadSpriteSheet("Lori/airboard.aura"_s, sheet, false);
+		}
+
+		// Try to load the script
+		ScriptBuildInput input;
+		ScriptContextType contextType = Collect(scriptPath, GetDefinedSymbols(), input);
+		if (contextType == ScriptContextType::Unknown) {
+			LOGE("Cannot compile the script \"{}\"", scriptPath);
+#if defined(DEATH_DEBUG)
+			levelHandler->_console->WriteLine(UI::MessageLevel::Error, "Cannot compile the script. Please correct the code and try again."_s);
+#endif
+			return;
+		}
+
+		StringView contextName = (contextType == ScriptContextType::Legacy ? "Legacy"_s : "Standard"_s);
+		LOGD("Compiling script \"{}\" with \"{}\" context", scriptPath, contextName);
+#if defined(DEATH_DEBUG)
+		levelHandler->_console->WriteLine(UI::MessageLevel::Debug, Death::format("Compiling script with \"{}\" context", contextName));
+#endif
+		PrepareEngine(contextType);
+
+		ScriptBuildResult r = Build(input);
+		if (r != ScriptBuildResult::Success) {
+			LOGE("Cannot compile the script \"{}\"", scriptPath);
+#if defined(DEATH_DEBUG)
+			levelHandler->_console->WriteLine(UI::MessageLevel::Error, "Cannot compile the script. Please correct the code and try again."_s);
+#endif
+			return;
+		}
+
+		LOGD("Script \"{}\" compiled successfully", scriptPath);
+
+		// Enable all callbacks by default
+		_enabledCallbacks.setAll();
+		ResolveHooks();
+
+		// Snapshot the level's palette so scripts see it via jjPalette and can restore it via jjPAL::reset()
+		CaptureLevelPalette();
+	}
+
+	HashMap<String, bool> LevelScriptLoader::GetDefinedSymbols()
+	{
+		return {
+#if defined(DEATH_TARGET_ANDROID)
+			{ "TARGET_ANDROID"_s, true },
+#elif defined(DEATH_TARGET_APPLE)
+			{ "TARGET_APPLE"_s, true },
+#	if defined(DEATH_TARGET_IOS)
+			{ "TARGET_IOS"_s, true },
+#	endif
+#elif defined(DEATH_TARGET_EMSCRIPTEN)
+			{ "TARGET_EMSCRIPTEN"_s, true },
+#elif defined(DEATH_TARGET_WINDOWS)
+			{ "TARGET_WINDOWS"_s, true },
+#	if defined(DEATH_TARGET_WINDOWS_RT)
+			{ "TARGET_WINDOWS_RT"_s, true },
+#	endif
+#elif defined(DEATH_TARGET_SWITCH)
+			{ "TARGET_SWITCH"_s, true },
+#elif defined(DEATH_TARGET_UNIX)
+			{ "TARGET_UNIX"_s, true },
+#endif
+
+#if defined(DEATH_TARGET_BIG_ENDIAN)
+			{ "TARGET_BIG_ENDIAN"_s, true },
+#endif
+#if defined(DEATH_TARGET_CONSTRAINED_MEMORY)
+			{ "TARGET_CONSTRAINED_MEMORY"_s, true },
+#endif
+
+#if defined(WITH_AUDIO)
+			{ "WITH_AUDIO"_s, true },
+#endif
+#if defined(WITH_VORBIS)
+			{ "WITH_VORBIS"_s, true },
+#endif
+#if defined(WITH_OPENMPT)
+			{ "WITH_OPENMPT"_s, true },
+#endif
+#if defined(WITH_XMP)
+			{ "WITH_XMP"_s, true },
+#endif
+#if defined(WITH_IMGUI)
+			{ "WITH_IMGUI"_s, true },
+#endif
+#if defined(WITH_THREADS)
+			{ "WITH_THREADS"_s, true },
+#endif
+			{ "Resurrection"_s, true }
+		};
+	}
+
+	void LevelScriptLoader::PrepareEngine(ScriptContextType contextType)
+	{
+		SetContextType(contextType);
+		RegisterBuiltInFunctions(GetEngine());
+		switch (contextType) {
+			case ScriptContextType::Legacy:
+				RegisterLegacyFunctions(GetEngine());
+				// Strings of JJ2+ are bytes of Windows-1252 as they're written, `§1` of a text is 0xA7 there (the default
+				// UTF-8 scanner made it 0xC2 0xA7, drawn as `Â§`) - the text is recoded when it's drawn
+				GetEngine()->SetEngineProperty(asEP_SCRIPT_SCANNER, 0);
+				// The language as the older AngelScript of JJ2+ has it
+				GetEngine()->SetEngineProperty(asEP_ALLOW_NONCONST_IMPLICIT_THIS_CALL, true);
+				GetEngine()->SetEngineProperty(asEP_MEMBER_INIT_MODE, 0);
+				GetEngine()->SetEngineProperty(asEP_FOREACH_SUPPORT, false);
+				break;
+			case ScriptContextType::Standard:
+				RegisterStandardFunctions(GetEngine(), GetMainModule());
+#if defined(WITH_ANGELSCRIPT_MIXINS)
+				GetEngine()->SetEngineProperty(asEP_ALLOW_MIXIN_FUNCTIONS, true);
+#endif
+				break;
+		}
+
+		// The global variables are initialized in OnLevelLoad(), once the players exist - scripts of JJ2+ take them in the
+		// initializers of their variables (`int oldScore = jjLocalPlayers[0].score;`), and the script is built before
+		GetEngine()->SetEngineProperty(asEP_INIT_GLOBAL_VARS_AFTER_BUILD, false);
+	}
+
+	void LevelScriptLoader::ResolveHooks()
+	{
+		switch (GetContextType()) {
+			case ScriptContextType::Legacy:
+				_onLevelUpdate = GetMainModule()->GetFunctionByDecl("void onMain()");
+				_onDrawAmmo = GetMainModule()->GetFunctionByDecl("bool onDrawAmmo(jjPLAYER@ player, jjCANVAS@ canvas)");
+				_onDrawHealth = GetMainModule()->GetFunctionByDecl("bool onDrawHealth(jjPLAYER@ player, jjCANVAS@ canvas)");
+				_onDrawLives = GetMainModule()->GetFunctionByDecl("bool onDrawLives(jjPLAYER@ player, jjCANVAS@ canvas)");
+				_onDrawPlayerTimer = GetMainModule()->GetFunctionByDecl("bool onDrawPlayerTimer(jjPLAYER@ player, jjCANVAS@ canvas)");
+				_onDrawScore = GetMainModule()->GetFunctionByDecl("bool onDrawScore(jjPLAYER@ player, jjCANVAS@ canvas)");
+				_onDrawGameModeHUD = GetMainModule()->GetFunctionByDecl("bool onDrawGameModeHUD(jjPLAYER@ player, jjCANVAS@ canvas)");
+				_onPlayer = GetMainModule()->GetFunctionByDecl("void onPlayer(jjPLAYER@)");
+				// Runs before onPlayer() within the same tick, which is where a script belongs that wants to change what
+				// the player believes its controls are doing (see jjPLAYER's key properties)
+				_onPlayerInput = GetMainModule()->GetFunctionByDecl("void onPlayerInput(jjPLAYER@)");
+				_onPlayerDraw = GetMainModule()->GetFunctionByDecl("void onPlayerDraw(jjPLAYERDRAW&)");
+				_onObjectHit = GetMainModule()->GetFunctionByDecl("void onObjectHit(jjOBJ@, jjOBJ@, jjPLAYER@, int)");
+				for (std::int32_t i = 0; i < 8; i++) {
+					char decl[64];
+					std::size_t length = formatInto(decl, "void onDrawLayer{}(jjPLAYER@, jjCANVAS@)", i + 1);
+					decl[length] = '\0';
+					_onDrawLayer[i] = GetMainModule()->GetFunctionByDecl(decl);
+				}
+				break;
+			case ScriptContextType::Standard:
+				_onLevelUpdate = GetMainModule()->GetFunctionByDecl("void onLevelUpdate(float)");
+				// TODO: Add draw callbacks
+				break;
+		}
+	}
+
+#if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
+	bool LevelScriptLoader::CanHotReload() const
+	{
+		// Only where the script of this machine runs everything
+		return (_levelHandler != nullptr && _scriptText.empty() && _levelHandler->IsLocalSession());
+	}
+
+	void LevelScriptLoader::CheckHotReload()
+	{
+		// The files are checked a few times a second
+		if (!CanHotReload() || _lastHotReloadCheck.GetSecondsSince() < 0.5f) {
+			return;
+		}
+		_lastHotReloadCheck = TimeStamp::Now();
+		if (!HaveScriptFilesChanged()) {
+			return;
+		}
+
+		SmallVector<ScriptMessage, 4> messages;
+		std::uint32_t changedCount = 0, addedCount = 0;
+		HotReloadResult result = HotReload(messages, changedCount, addedCount);
+
+		UI::MessageLevel level;
+		String text;
+		switch (result) {
+			case HotReloadResult::Reloaded:
+				ResolveHooks();
+				level = UI::MessageLevel::Info;
+				text = Death::format("Script reloaded - {} {} changed", changedCount, changedCount == 1 ? "function" : "functions");
+				if (addedCount > 0) {
+					text += Death::format(", {} added", addedCount);
+				}
+				break;
+			case HotReloadResult::BuildFailed:
+				level = UI::MessageLevel::Error;
+				text = "Script not reloaded - it has errors"_s;
+				break;
+			default:
+				level = UI::MessageLevel::Warning;
+				text = "Script not reloaded - the level has to be restarted to apply the changes"_s;
+				break;
+		}
+
+		LOGI("{}", text);
+		if (_levelHandler->_console != nullptr) {
+			_levelHandler->_console->WriteLine(level, text);
+			// The first errors are enough to find them, all of them are in the log
+			std::size_t shown = 0;
+			for (const ScriptMessage& message : messages) {
+				if (message.Type != asMSGTYPE_ERROR || shown >= 3) {
+					continue;
+				}
+				_levelHandler->_console->WriteLine(level, message.Section.empty() ? message.Text
+					: Death::format("{}({}): {}", fs::GetFileName(message.Section), message.Row, message.Text));
+				shown++;
+			}
+		}
+	}
+#endif
+
+	LevelScriptLoader::~LevelScriptLoader()
+	{
+		// Release the reference each cached jjLAYER proxy holds (the script side may still hold its own references)
+		for (auto& pair : _layerProxies) {
+			if (pair.second != nullptr) {
+				pair.second->Release();
+			}
+		}
+		for (auto& pair : _tileProxies) {
+			pair.second->Release();
+		}
+		// The objects of the game a script still drives stop now, while the script can still be released
+		ReleaseObjects();
+		// What the script drew refers to the graphics of the animation tables
+		_worldCanvas = nullptr;
+		_layerCanvas = nullptr;
+		for (auto& pair : _spritePaletteOffsets) {
+			if (pair.second >= 0) {
+				ContentResolver::Get().ReleasePaletteOffset(pair.second);
+			}
+		}
+		if (_spriteModeMappings != nullptr) {
+			for (std::int32_t i = 0; i < 256; i++) {
+				ReleaseMappingPalette(_spriteModeMappings[i]);
+			}
+		}
+		// Gives the graphics of the game back as they were, before anything else of the level goes
+		_animTables = nullptr;
+	}
+
+	void LevelScriptLoader::CaptureLevelPalette()
+	{
+		auto palettes = ContentResolver::Get().GetPalettes();
+		for (std::int32_t i = 0; i < ContentResolver::ColorsPerPalette; i++) {
+			std::uint32_t c = palettes[i];
+			jjPALCOLOR col;
+			col.red = (std::uint8_t)(c & 0xFF);
+			col.green = (std::uint8_t)((c >> 8) & 0xFF);
+			col.blue = (std::uint8_t)((c >> 16) & 0xFF);
+			jjPalette.setColorEntry((std::uint8_t)i, col);
+			jjBackupPalette.setColorEntry((std::uint8_t)i, col);
+			// The converter applies the palette MLLE would, so it's the one the level starts with
+			_mllePalette.setColorEntry((std::uint8_t)i, col);
+		}
+	}
+
+	bool LevelScriptLoader::OnReadScript(StringView absolutePath, String& content)
+	{
+		if (_scriptText.empty() || absolutePath != _scriptTextPath) {
+			return false;
+		}
+		content = _scriptText;
+		return true;
+	}
+
+	void LevelScriptLoader::OnScriptSectionAdded(StringView content)
+	{
+		// BEHAVIOR::DESTRUCTSCENERY, OBJECT::COLLAPSESCENERY etc. - scripts look the objects up by them or kill them to break
+		// their tiles, without changing the templates (see SpawnSceneryObject())
+		if (!_scriptUsesScenery && content.find("SCENERY"_s) != nullptr) {
+			_scriptUsesScenery = true;
+		}
+	}
+
+	void LevelScriptLoader::OnAddGameSections(ScriptBuildInput& input)
+	{
+		switch (input.ContextType) {
+			case ScriptContextType::Legacy:
+				input.Sections.push_back({ "JJ2+ Help"_s, String::nullTerminatedGlobalView(LegacyHelpPages) });
+				break;
+			case ScriptContextType::Standard:
+				input.Sections.push_back({ "__ActorBase"_s, ScriptActorWrapper::GetLibraryCode() });
+				break;
+			default:
+				break;
+		}
+	}
+
+	String LevelScriptLoader::OnProcessInclude(StringView includePath, StringView scriptPath)
+	{
+		// Skip MLLE files, because it's handled natively
+		if (includePath.hasPrefix("MLLE-Include-"_s) && includePath.hasSuffix(".asc"_s)) {
+			// The include of weapons (`MLLE-Include-1.5w.asc` and later) has MLLE::Setup() take the weapons of the script,
+			// set up as the level has them (see Formats::WeaponsChunk) with the hook of SEweapon.asc it includes
+			if (includePath.hasSuffix("w.asc"_s) && AddScriptSection("MLLE-Weapons", MlleWeaponsSetup)) {
+				String path = FindServerFile("SEweapon.asc"_s);
+				if (path.empty()) {
+					path = fs::FindPathCaseInsensitive(fs::CombinePath(ContentResolver::Get().GetSourcePath(), "SEweapon.asc"_s));
+				}
+				AddRequiredFile("SEweapon.asc"_s, path, false);
+				return path;
+			}
+			return {};
+		}
+
+		String path = FindServerFile(includePath);
+		// Next to the script first, as a level with its own libraries has them, then in the files of the original game
+		if (path.empty() && !scriptPath.empty()) {
+			path = fs::FindPathCaseInsensitive(fs::CombinePath(fs::GetDirectoryName(scriptPath), includePath));
+			if (!fs::IsReadableFile(path)) {
+				path = {};
+			}
+		}
+#if defined(WITH_LEVEL_PACKS)
+		// A level of a pack has its libraries among the original files of the pack
+		if (path.empty() && _levelHandler != nullptr) {
+			path = LevelPacks::LevelPackLibrary::Get().FindOriginalFile(_levelHandler->GetLevelName(), includePath);
+			if (!fs::IsReadableFile(path)) {
+				path = {};
+			}
+		}
+#endif
+		if (path.empty()) {
+			path = fs::FindPathCaseInsensitive(fs::CombinePath(ContentResolver::Get().GetSourcePath(), includePath));
+		}
+		AddRequiredFile(includePath, path, false);
+		return path;
+	}
+
+	void LevelScriptLoader::OnProcessPragma(StringView content, ScriptContextType& contextType)
+	{
+		// #pragma target Resurrection - Changes script context type to Standard
+		if (content == "target Resurrection"_s) {
+			contextType = ScriptContextType::Standard;
+			return;
+		}
+
+		// #pragma require "file" / #pragma offer "file" - the clients of an online game get the file too, as in JJ2+
+		bool optional = content.hasPrefix("offer"_s);
+		if (!optional && !content.hasPrefix("require"_s)) {
+			return;
+		}
+		StringView quoted = content.exceptPrefix(optional ? 5 : 7).trimmed();
+		if (quoted.size() > 2 && (quoted[0] == '"' || quoted[0] == '\'') && quoted[quoted.size() - 1] == quoted[0]) {
+			StringView fileName = quoted.slice(1, quoted.size() - 1);
+			AddRequiredFile(fileName, FindScriptFilePath(fileName), optional);
+		}
+	}
+
+	String LevelScriptLoader::FindServerFile(StringView fileName, bool downloadedOnly) const
+	{
+#if defined(WITH_MULTIPLAYER)
+		if (_levelHandler == nullptr) {
+			return {};
+		}
+		if (auto* mpHandler = runtime_cast<Multiplayer::MpLevelHandler>(_levelHandler)) {
+			return mpHandler->FindScriptAsset(fileName, downloadedOnly);
+		}
+#endif
+		return {};
+	}
+
+	bool LevelScriptLoader::IsScriptOfServer() const
+	{
+#if defined(WITH_MULTIPLAYER)
+		auto* mpHandler = runtime_cast<Multiplayer::MpLevelHandler>(_levelHandler);
+		return (mpHandler != nullptr && !mpHandler->IsServer());
+#else
+		return false;
+#endif
+	}
+
+	String LevelScriptLoader::GetStagingPath(StringView fileName, bool forWrite)
+	{
+		// As in JJ2+, a script of a server saves at most this many files on a client
+		constexpr std::size_t MaxFilesOfServer = 16;
+
+		String directory;
+#if defined(WITH_MULTIPLAYER)
+		if (auto* mpHandler = runtime_cast<Multiplayer::MpLevelHandler>(_levelHandler)) {
+			directory = mpHandler->GetScriptStagingDirectory();
+		}
+#endif
+		if (directory.empty()) {
+			directory = fs::CombinePath(ContentResolver::Get().GetCachePath(), "Staging"_s);
+		} else if (forWrite) {
+			bool saved = false;
+			for (const String& stagedFile : _stagedFiles) {
+				saved |= StringUtils::equalsIgnoreCase(stagedFile, fileName);
+			}
+			if (!saved) {
+				if (_stagedFiles.size() >= MaxFilesOfServer) {
+					return {};
+				}
+				_stagedFiles.emplace_back(fileName);
+			}
+		}
+		return fs::CombinePath(directory, fileName);
+	}
+
+	void LevelScriptLoader::AddRequiredFile(StringView fileName, StringView fullPath, bool optional)
+	{
+		if (!IsScriptFileNameSafe(fileName)) {
+			return;
+		}
+		for (RequiredFile& file : _requiredFiles) {
+			if (StringUtils::equalsIgnoreCase(file.Name, fileName)) {
+				// Required by one and offered by another is required
+				file.Optional = (file.Optional && optional);
+				return;
+			}
+		}
+		_requiredFiles.push_back({ fileName, (fs::IsReadableFile(fullPath) ? String(fullPath) : String()), optional });
+	}
+
+	String LevelScriptLoader::FindScriptFilePath(StringView fileName) const
+	{
+		if (!IsScriptFileNameSafe(fileName)) {
+			return {};
+		}
+		String path = FindServerFile(fileName);
+		if (!path.empty()) {
+			return path;
+		}
+		// Next to the script, among the files of the pack of the level, in the content, then among the files of the original game
+		path = fs::FindPathCaseInsensitive(fs::CombinePath(fs::GetDirectoryName(_scriptPath), fileName));
+		if (fs::IsReadableFile(path)) {
+			return path;
+		}
+#if defined(WITH_LEVEL_PACKS)
+		if (_levelHandler != nullptr) {
+			path = LevelPacks::LevelPackLibrary::Get().FindOriginalFile(_levelHandler->GetLevelName(), fileName);
+			if (!path.empty() && fs::IsReadableFile(path)) {
+				return path;
+			}
+		}
+#endif
+		auto& resolver = ContentResolver::Get();
+		path = resolver.FindContentFile(fileName);
+		if (fs::IsReadableFile(path)) {
+			return path;
+		}
+		path = fs::FindPathCaseInsensitive(fs::CombinePath(resolver.GetSourcePath(), fileName));
+		return (fs::IsReadableFile(path) ? path : String());
+	}
+
+	String LevelScriptLoader::FindOriginalScript(StringView cachedPath, bool& isIdentical)
+	{
+		isIdentical = false;
+		auto& resolver = ContentResolver::Get();
+		String cacheEpisodes = NormalizePath(fs::CombinePath(resolver.GetCachePath(), "Episodes"_s));
+		if (cacheEpisodes.empty() || !NormalizePath(cachedPath).hasPrefix(cacheEpisodes)) {
+			return {};
+		}
+		String original = fs::FindPathCaseInsensitive(fs::CombinePath(resolver.GetSourcePath(), fs::GetFileName(cachedPath)));
+		if (original.empty() || !fs::IsReadableFile(original)) {
+			return {};
+		}
+
+		auto s1 = fs::Open(cachedPath, FileAccess::Read);
+		auto s2 = fs::Open(original, FileAccess::Read);
+		if (s1->IsValid() && s2->IsValid() && s1->GetSize() == s2->GetSize()) {
+			char buffer1[4096], buffer2[4096];
+			isIdentical = true;
+			for (std::int64_t left = s1->GetSize(); left > 0 && isIdentical;) {
+				std::int32_t chunk = std::int32_t(std::min<std::int64_t>(left, sizeof(buffer1)));
+				isIdentical = (s1->Read(buffer1, chunk) == chunk && s2->Read(buffer2, chunk) == chunk && std::memcmp(buffer1, buffer2, chunk) == 0);
+				left -= chunk;
+			}
+		}
+		return original;
+	}
+
+#if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
+	String LevelScriptLoader::OnFindOriginalFile(StringView absolutePath)
+	{
+		if (!CanHotReload()) {
+			return {};
+		}
+		// A copy that differs from its original was converted from another version, it's left alone
+		bool isIdentical;
+		String original = FindOriginalScript(absolutePath, isIdentical);
+		return (isIdentical ? original : String());
+	}
+#endif
+
+	void LevelScriptLoader::OnBeforeScriptCall()
+	{
+		// The script sees the objects as they are now
+		SyncObjectsFromActors();
+		PullWeather();
+	}
+
+	void LevelScriptLoader::PullWeather(bool force)
+	{
+		if (!force && _levelHandler->_weatherType == _appliedWeather && _levelHandler->_weatherIntensity == _appliedWeatherIntensity) {
+			return;
+		}
+		_appliedWeather = _levelHandler->_weatherType;
+		_appliedWeatherIntensity = _levelHandler->_weatherIntensity;
+		snowing = IsWeatherActive(_appliedWeather);
+		snowingIntensity = _appliedWeatherIntensity;
+		// The type and outdoors-only are kept while nothing falls (WeatherType::Inactive), as JJ2+ keeps them; weather
+		// stopped without them leaves what the script has
+		WeatherType weatherKind = GetWeatherKind(_appliedWeather);
+		if (weatherKind != WeatherType::None) {
+			snowingOutdoors = ((_appliedWeather & WeatherType::OutdoorsOnly) == WeatherType::OutdoorsOnly);
+			snowingType = std::int32_t(weatherKind) - 1;
+		} else if (force) {
+			snowingOutdoors = false;
+			snowingType = 0;
+		}
+	}
+
+	bool LevelScriptLoader::OwnsWeather() const
+	{
+		return (GetContextType() == ScriptContextType::Legacy);
+	}
+
+	void LevelScriptLoader::OnAfterScriptCall()
+	{
+		// The objects and the players get what the script changed of them
+		SyncObjectsToActors();
+		for (auto& store : _playerBackingStore) {
+			store.second->ApplyScriptFields();
+		}
+		// Any echo makes the sounds of the level echo (caves)
+		float echo = (levelEcho > 0 ? 1.0f : 0.0f);
+		if (_levelHandler->GetSfxEcho() != echo) {
+			_levelHandler->SetSfxEcho(echo);
+		}
+		// The sprites of the game show what the script changed of the animations
+		if (_animTables != nullptr) {
+			_animTables->Flush();
+		}
+
+		// The weather as the script set it, SNOWING::Type is one less than WeatherType
+		WeatherType weather = WeatherType::None;
+		if (snowingType >= 0 && snowingType <= 3) {
+			weather = WeatherType(snowingType + 1);
+			if (snowingOutdoors) {
+				weather |= WeatherType::OutdoorsOnly;
+			}
+			if (!snowing) {
+				weather |= WeatherType::Inactive;
+			}
+		}
+		if (weather != _appliedWeather || snowingIntensity != _appliedWeatherIntensity) {
+			_appliedWeather = weather;
+			_appliedWeatherIntensity = snowingIntensity;
+			_levelHandler->SetWeather(weather, snowingIntensity);
+		}
+	}
+
+	void LevelScriptLoader::OnLevelLoad()
+	{
+		// jjTileCount, which initializers of global variables may read already, grows by jjTilesFromTileset()
+		if (auto tileMap = _levelHandler->TileMap()) {
+			numberOfTiles = std::uint32_t(tileMap->GetLoadedTileCount());
+		}
+		UpdateViewSize();
+		UpdateGameMode();
+		// The behaviors of objects run only on the server of an online game, the clients draw what they drew
+		_recordsObjectDraws = (_levelHandler->IsServer() && !_levelHandler->IsLocalSession());
+
+		// The weather of the level, scripts start and stop it by these
+		PullWeather(true);
+		ApplyLevelSettings();
+
+		// Scenery is a part of its tile, it has an object only where a script drives it (see Legacy::ScriptSceneryObject),
+		// a script can still register a spawner of its own over this one
+		for (EventType type : { EventType::SceneryDestruct, EventType::SceneryDestructButtstomp, EventType::SceneryDestructSpeed, EventType::SceneryCollapse,
+			EventType::TriggerArea }) {
+			_levelHandler->EventSpawner()->RegisterSpawnable(type, SpawnSceneryObject);
+		}
+		_levelHandler->EventSpawner()->RegisterSpawnable(EventType::PassthroughEvent, SpawnPassthroughObject);
+
+		// See the constructor, a variable whose initializer fails is left at its default, as AngelScript leaves it
+		{
+			OnBeforeScriptCall();
+			asIScriptContext* ctx = GetEngine()->RequestContext();
+			if (GetMainModule()->ResetGlobalVars(ctx) < 0) {
+				LOGE("Cannot initialize all global variables of the script");
+			}
+			GetEngine()->ReturnContext(ctx);
+			OnAfterScriptCall();
+		}
+
+		asIScriptFunction* func = GetMainModule()->GetFunctionByDecl("void onLevelLoad()");
+		if (func != nullptr) {
+			OnBeforeScriptCall();
+			asIScriptContext* ctx = GetEngine()->RequestContext();
+
+			ctx->Prepare(func);
+			std::int32_t r = ctx->Execute();
+			if (r == asEXECUTION_EXCEPTION) {
+				AS_LOG_EXCEPTION(ctx);
+			}
+
+			GetEngine()->ReturnContext(ctx);
+			OnAfterScriptCall();
+		}
+
+		// The scenery is activated by the templates as they are now, see RefreshSceneryObjects()
+		_sceneryObjectsMask = GetSceneryObjectsMask();
+		_levelLoadDone = true;
+	}
+
+	void LevelScriptLoader::OnLevelBegin()
+	{
+		asIScriptFunction* func = GetMainModule()->GetFunctionByDecl("void onLevelBegin()");
+		if (func == nullptr) {
+			return;
+		}
+
+		OnBeforeScriptCall();
+		asIScriptContext* ctx = GetEngine()->RequestContext();
+
+		ctx->Prepare(func);
+		std::int32_t r = ctx->Execute();
+		if (r == asEXECUTION_EXCEPTION) {
+			AS_LOG_EXCEPTION(ctx);
+		}
+
+		GetEngine()->ReturnContext(ctx);
+		OnAfterScriptCall();
+	}
+
+	void LevelScriptLoader::OnReplacing()
+	{
+		if (_animTables != nullptr) {
+			_animTables->RestoreNativeGraphics();
+		}
+	}
+
+	void LevelScriptLoader::OnLevelReload()
+	{
+		// The level went back to a checkpoint, but not what scripts wrote to it - the boss is to be activated again
+		ReapplyEventWrites();
+		_bossAreaActivated = false;
+		// JJ2+ starts the objects again, those scripts made are gone (scripts make them again then)
+		DeleteObjectsOfScripts();
+		CallLevelReload();
+	}
+
+	void LevelScriptLoader::OnLocalLevelReload()
+	{
+		// The objects are the server's, only what this machine shows goes back (layers, music, the fight with the boss)
+		_bossAreaActivated = false;
+		CallLevelReload();
+	}
+
+	bool LevelScriptLoader::IsInBossFight(Actors::Player* player) const
+	{
+		auto it = _playerBackingStore.find(player->GetPlayerIndex());
+		return (it != _playerBackingStore.end() && it->second->bossActive);
+	}
+
+	void LevelScriptLoader::CallLevelReload()
+	{
+		asIScriptFunction* func = GetMainModule()->GetFunctionByDecl("void onLevelReload()");
+		if (func == nullptr) {
+			return;
+		}
+
+		OnBeforeScriptCall();
+		asIScriptContext* ctx = GetEngine()->RequestContext();
+
+		ctx->Prepare(func);
+		std::int32_t r = ctx->Execute();
+		if (r == asEXECUTION_EXCEPTION) {
+			AS_LOG_EXCEPTION(ctx);
+		}
+
+		GetEngine()->ReturnContext(ctx);
+		OnAfterScriptCall();
+	}
+
+	bool LevelScriptLoader::OnLocalChat(StringView text)
+	{
+		// Not for what a script says itself (jjChat())
+		if (GetContextType() != ScriptContextType::Legacy || _sendingScriptChat) {
+			return false;
+		}
+		asIScriptFunction* func = GetMainModule()->GetFunctionByDecl("bool onLocalChat(string &in, CHAT::Type)");
+		if (func == nullptr) {
+			return false;
+		}
+
+		OnBeforeScriptCall();
+		asIScriptContext* ctx = GetEngine()->RequestContext();
+
+		// A message to everyone, CHAT::NORMAL
+		String message(text);
+		ctx->Prepare(func);
+		ctx->SetArgObject(0, &message);
+		ctx->SetArgDWord(1, 0);
+		bool handled = false;
+		std::int32_t r = ctx->Execute();
+		if (r == asEXECUTION_EXCEPTION) {
+			AS_LOG_EXCEPTION(ctx);
+		} else if (r == asEXECUTION_FINISHED) {
+			handled = (ctx->GetReturnByte() != 0);
+		}
+
+		GetEngine()->ReturnContext(ctx);
+		OnAfterScriptCall();
+		return handled;
+	}
+
+	void LevelScriptLoader::OnReceivePacket(std::int32_t fromClientID, ArrayView<const std::uint8_t> data)
+	{
+		if (GetContextType() != ScriptContextType::Legacy) {
+			return;
+		}
+		asIScriptFunction* func = GetMainModule()->GetFunctionByDecl("void onReceive(jjSTREAM &in, int)");
+		if (func == nullptr) {
+			return;
+		}
+
+		Legacy::jjSTREAM* stream = Legacy::jjSTREAM::Create();
+		stream->AppendData(data);
+
+		OnBeforeScriptCall();
+		asIScriptContext* ctx = GetEngine()->RequestContext();
+		ctx->Prepare(func);
+		ctx->SetArgAddress(0, stream);
+		ctx->SetArgDWord(1, std::uint32_t(fromClientID));
+		if (ctx->Execute() == asEXECUTION_EXCEPTION) {
+			AS_LOG_EXCEPTION(ctx);
+		}
+		GetEngine()->ReturnContext(ctx);
+		OnAfterScriptCall();
+		stream->Release();
+	}
+
+	bool LevelScriptLoader::OnCheat(StringView cheat)
+	{
+		if (GetContextType() != ScriptContextType::Legacy) {
+			return false;
+		}
+		asIScriptFunction* func = GetMainModule()->GetFunctionByDecl("bool onCheat(string &in)");
+		if (func == nullptr) {
+			return false;
+		}
+
+		OnBeforeScriptCall();
+		asIScriptContext* ctx = GetEngine()->RequestContext();
+
+		String text(cheat);
+		ctx->Prepare(func);
+		ctx->SetArgObject(0, &text);
+		bool handled = false;
+		std::int32_t r = ctx->Execute();
+		if (r == asEXECUTION_EXCEPTION) {
+			AS_LOG_EXCEPTION(ctx);
+		} else if (r == asEXECUTION_FINISHED) {
+			handled = (ctx->GetReturnByte() != 0);
+		}
+
+		GetEngine()->ReturnContext(ctx);
+		OnAfterScriptCall();
+		return handled;
+	}
+
+	void LevelScriptLoader::UpdateViewSize()
+	{
+		// The HUD callbacks set them for the view they draw, a script without any reads them too; before the views are
+		// made, they're of the size the game is made for
+		Vector2i viewSize = _levelHandler->GetViewSize();
+		if (viewSize.X <= 0 || viewSize.Y <= 0) {
+			viewSize = Vector2i(LevelHandler::DefaultWidth, LevelHandler::DefaultHeight);
+		}
+		Vector2i subscreenSize = viewSize;
+		if (!_levelHandler->_assignedViewports.empty()) {
+			// The view of the first player, there's no other one without splitscreen
+			Rectf bounds = _levelHandler->_assignedViewports[0]->GetBounds();
+			if (bounds.W >= 1.0f && bounds.H >= 1.0f) {
+				subscreenSize = Vector2i(std::int32_t(bounds.W), std::int32_t(bounds.H));
+			}
+		}
+
+		realVideoW = viewSize.X;
+		realVideoH = viewSize.Y;
+		subVideoW = subscreenSize.X;
+		subVideoH = subscreenSize.Y;
+		checkedMaxSubVideoWidth = (_maxResolution.X > 0 ? _maxResolution.X : subscreenSize.X);
+		checkedMaxSubVideoHeight = (_maxResolution.Y > 0 ? _maxResolution.Y : subscreenSize.Y);
+	}
+
+	std::int32_t LevelScriptLoader::GetGameTick() const
+	{
+		// The level goes back in time to a checkpoint when a player dies, the ticks of JJ2+ never do - the scripts would
+		// stop until the time caught up again
+		float elapsedFrames = _levelHandler->_elapsedFrames;
+		if (elapsedFrames < _lastElapsedFrames) {
+			_rolledBackFrames += _lastElapsedFrames - elapsedFrames;
+		}
+		_lastElapsedFrames = elapsedFrames;
+
+		// It should update at 70 FPS instead of 60 FPS
+		return (std::int32_t)((elapsedFrames + _rolledBackFrames) * (70.0f / 60.0f));
+	}
+
+	void LevelScriptLoader::OnLevelUpdate(float timeMult)
+	{
+#if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
+		CheckHotReload();
+#endif
+		// What the script drew in the level lasts until it updates again, in the next tick - a frame without one draws it
+		// again, the objects draw only in ticks too (see Legacy::ScriptObjectHost::OnUpdate())
+		std::int32_t currentTick = GetGameTick();
+		for (auto& store : _playerBackingStore) {
+			store.second->ApplyPendingSpeed(currentTick);
+			store.second->UpdateLaps(currentTick);
+		}
+		if (_pendingBossActivation) {
+			// See OnActorAdded(), nothing happens if a boss is active already
+			_pendingBossActivation = false;
+			auto players = _levelHandler->GetPlayers();
+			_levelHandler->BroadcastTriggeredEvent(players.empty() ? nullptr : players[0], EventType::AreaActivateBoss, nullptr);
+		}
+		// Frames of JJ2+ are its ticks, scripts time what they draw by it (blinking, animations)
+		renderFrame = currentTick;
+		if (_worldCanvas != nullptr && _canvasClearTick != currentTick) {
+			_worldCanvas->Clear();
+			_canvasClearTick = currentTick;
+		}
+		// What the scripts of the server drew for the objects, where they are in this frame
+		if (!_remoteObjectDraws.empty() || _remoteCanvas != nullptr) {
+			AddRemoteObjectDraws();
+		}
+		// The weather a level starts (an event of weather) also without a callback of the script in each tick
+		PullWeather();
+		if (_particles != nullptr || (snowing && OwnsWeather())) {
+			UpdateParticles(currentTick);
+		}
+		// A slow frame runs a few ticks of the objects at once, the age in ticks says nothing then
+		if (!_loopedSamples.empty()) {
+			StopUnusedLoopedSamples(_loopCheckTick);
+		}
+		_loopCheckTick = currentTick;
+		UpdateViewSize();
+		UpdateGameMode();
+		RefreshSceneryObjects();
+		UpdateWaterLevel(currentTick);
+
+		if (_layerCanvas == nullptr && !ContentResolver::Get().IsHeadless() &&
+			std::any_of(std::begin(_onDrawLayer), std::end(_onDrawLayer), [](asIScriptFunction* f) { return f != nullptr; })) {
+			_layerCanvas = std::make_unique<Legacy::ScriptLayerCanvas>(this);
+			_layerCanvas->OrderedDraws = true;
+			_layerCanvas->SetParent(_levelHandler->_rootNode.get());
+		}
+
+		switch (GetContextType()) {
+			case ScriptContextType::Legacy: {
+				asIScriptFunction* onPlayer = _onPlayer;
+				asIScriptFunction* onPlayerInput = _onPlayerInput;
+				asIScriptFunction* onPlayerDraw = _onPlayerDraw;
+
+				if (_onLevelUpdate == nullptr && onPlayer == nullptr && onPlayerInput == nullptr && onPlayerDraw == nullptr) {
+					// jjGameTicks, as the ticks would have run; the sprites show what behaviors of objects changed of the
+					// animations as after onMain(), a script may have no other callback (plusPixelMapEx)
+					bool newTick = (_onLevelUpdateLastFrame <= currentTick);
+					_onLevelUpdateLastFrame = currentTick + 1;
+					if (newTick && _animTables != nullptr) {
+						_animTables->Flush();
+					}
+					if (newTick) {
+						for (auto& store : _playerBackingStore) {
+							store.second->DrawInSpriteMode();
+						}
+					}
+					break;
+				}
+				if (_onLevelUpdateLastFrame > currentTick) {
+					// No tick in this frame, the objects don't need to be synced either, the controls stay as the last
+					// tick left them
+					for (std::int32_t i = 0; i < ControlScheme::MaxSupportedPlayers; i++) {
+						ApplyInputOverrides(i);
+					}
+					break;
+				}
+
+				// Legacy context requires fixed frame count per second
+				OnBeforeScriptCall();
+				asIScriptContext* ctx = GetEngine()->RequestContext();
+
+				std::int32_t currentFrame = currentTick;
+				while (_onLevelUpdateLastFrame <= currentFrame) {
+					// The scripts decide again in each tick
+					std::fill(std::begin(_inputOverrideMask), std::end(_inputOverrideMask), 0);
+					if (onPlayerInput != nullptr) {
+						for (auto* player : _levelHandler->_players) {
+							// Only the players of this machine, their localPlayerID indexes arrays of jjLocalPlayerCount
+							if (!IsLocalPlayer(player)) {
+								continue;
+							}
+							ctx->Prepare(onPlayerInput);
+
+							jjPLAYER* p = GetPlayerBackingStore(player);
+							ctx->SetArgObject(0, p);
+
+							_localPlayerHookDepth++;
+							std::int32_t r = ctx->Execute();
+							_localPlayerHookDepth--;
+							if (r == asEXECUTION_EXCEPTION) {
+								AS_LOG_EXCEPTION(ctx);
+							}
+						}
+					}
+					if (_onLevelUpdate != nullptr) {
+						ctx->Prepare(_onLevelUpdate);
+						std::int32_t r = ctx->Execute();
+						if (r == asEXECUTION_EXCEPTION) {
+							AS_LOG_EXCEPTION(ctx);
+							// Don't call the method again if an exception occurs
+							//_onLevelUpdate = nullptr;
+						}
+					}
+					if (onPlayer != nullptr) {
+						for (auto* player : _levelHandler->_players) {
+							if (!IsLocalPlayer(player)) {
+								continue;
+							}
+							ctx->Prepare(onPlayer);
+
+							jjPLAYER* p = GetPlayerBackingStore(player);
+							ctx->SetArgObject(0, p);
+
+							_localPlayerHookDepth++;
+							std::int32_t r = ctx->Execute();
+							_localPlayerHookDepth--;
+							if (r == asEXECUTION_EXCEPTION) {
+								AS_LOG_EXCEPTION(ctx);
+								// Don't call the method again if an exception occurs
+								//_onLevelUpdate = nullptr;
+							}
+						}
+						// The players swim by the water as onPlayer() left it, the objects of the tick come after them in JJ2+
+						_levelHandler->_playerWaterLevel = _levelHandler->_waterLevel;
+						_levelHandler->_playerWaterLevelSet = true;
+					}
+					if (onPlayerDraw != nullptr) {
+						// What the script draws with a player (a shadow), the player is drawn as
+						// it is whatever the script changes of it
+						for (auto* player : _levelHandler->_players) {
+							jjPLAYER* p = GetPlayerBackingStore(player);
+							Legacy::jjPLAYERDRAW draw = {};
+							draw.name = draw.sprite = draw.sugarRush = draw.gunFlash = draw.invincibility = draw.trail = true;
+							draw.morphingExplosions = true;
+							// Only on an airboard, scripts tell one by it
+							draw.airboardBouncingMotion = draw.airboardPuff = (player->GetModifier() == Actors::Player::Modifier::Airboard);
+							draw.spriteMode = std::int32_t(p->get_spriteMode());
+							draw.spriteParam = p->get_spriteParam();
+							draw.layer = 4;
+							draw.curFrame = p->get_curFrame();
+							// The sign is the side the player faces, as in JJ2+ (scripts set 1 for "direction")
+							draw.xScale = (player->IsFacingLeft() ? -1.0f : 1.0f);
+							draw.yScale = 1.0f;
+							draw.lightType = std::int32_t(p->get_lightType());
+							draw.light = p->get_light();
+							draw._player = p;
+							std::int32_t shield = p->get_shieldType();
+							draw._shields = (shield > 0 && shield < 32 ? (1u << shield) : 0u);
+							const Legacy::jjPLAYERDRAW original = draw;
+
+							ctx->Prepare(onPlayerDraw);
+							ctx->SetArgAddress(0, &draw);
+							std::int32_t r = ctx->Execute();
+							if (r == asEXECUTION_EXCEPTION) {
+								AS_LOG_EXCEPTION(ctx);
+							}
+
+							// Another frame, offset, scale, angle or mode the script gave the player is drawn here in place of the
+							// player until the next tick (trapezes and burgers), the player isn't drawn without a sprite
+							p->ApplyPlayerDraw(draw, original);
+							bool replaced = (draw.curFrame != original.curFrame || draw.xOffset != original.xOffset ||
+								draw.yOffset != original.yOffset || draw.xScale != original.xScale || draw.yScale != original.yScale ||
+								draw.angle != original.angle || draw.spriteMode != original.spriteMode || draw.spriteParam != original.spriteParam ||
+								draw.layer != original.layer);
+							p->SetDrawnByScript(!draw.sprite || replaced);
+							if (draw.sprite && replaced && !ContentResolver::Get().IsHeadless()) {
+								std::int32_t cell = 0;
+								if (auto* graphics = GetAnimationTables().ResolveFrame(draw.curFrame, cell)) {
+									// In the colors of the fur of the player, as it draws itself
+									std::uint32_t mode = std::uint32_t(draw.spriteMode);
+									std::int32_t paletteOffset = (mode == Legacy::spriteType_NORMAL
+										? GetSpritePaletteOffset(Legacy::spriteType_PLAYER, std::uint8_t(GetScriptPlayerID(player)))
+										: GetSpritePaletteOffset(mode, draw.spriteParam));
+									Legacy::ScriptWorldCanvas::SpriteDraw sprite = { graphics, cell, draw.xOffset, draw.yOffset, 1, draw.xScale, draw.yScale,
+										draw.angle, mode, draw.spriteParam, GetLayerDrawZ(std::int8_t(draw.layer)), paletteOffset, player };
+									GetWorldCanvas().AddSprite(sprite);
+								}
+							}
+						}
+					}
+					_onLevelUpdateLastFrame++;
+				}
+
+				GetEngine()->ReturnContext(ctx);
+				OnAfterScriptCall();
+				// A sprite mode a player can't draw itself in, once for the ticks of this frame (the canvas was cleared)
+				for (auto& store : _playerBackingStore) {
+					store.second->DrawInSpriteMode();
+				}
+				break;
+			}
+			case ScriptContextType::Standard: {
+				_onLevelUpdateLastFrame = (int32_t)_levelHandler->_elapsedFrames;
+				if (_onLevelUpdate == nullptr) {
+					break;
+				}
+
+				// Standard context supports floating frame rate
+				OnBeforeScriptCall();
+				asIScriptContext* ctx = GetEngine()->RequestContext();
+
+				ctx->Prepare(_onLevelUpdate);
+				ctx->SetArgFloat(0, timeMult);
+				std::int32_t r = ctx->Execute();
+				if (r == asEXECUTION_EXCEPTION) {
+					AS_LOG_EXCEPTION(ctx);
+					// Don't call the method again if an exception occurs
+					_onLevelUpdate = nullptr;
+				}
+
+				GetEngine()->ReturnContext(ctx);
+				OnAfterScriptCall();
+				break;
+			}
+		}
+
+		if (_particlesDrawPending) {
+			_particlesDrawPending = false;
+			DrawParticles();
+		}
+
+		for (auto* player : _levelHandler->_players) {
+			auto it = _playerBackingStore.find(player->GetPlayerIndex());
+			if (it != _playerBackingStore.end()) {
+				if (it->second->_timerState == 1) { // STARTED
+					it->second->_timerLeft -= timeMult;
+					if (it->second->_timerLeft <= 0.0f) {
+						it->second->_timerState = 0; // STOPPED
+						asIScriptFunction* func = (asIScriptFunction*)it->second->_timerCallback;
+						if (func == nullptr) {
+							func = GetMainModule()->GetFunctionByName("onPlayerTimerEnd");
+							if (func == nullptr) {
+								continue;
+							}
+						}
+
+						OnBeforeScriptCall();
+						asIScriptContext* ctx = GetEngine()->RequestContext();
+
+						ctx->Prepare(func);
+
+						std::int32_t typeId = 0;
+						if (func->GetParam(0, &typeId) >= 0) {
+							if ((typeId & (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) == (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) {
+								asITypeInfo* typeInfo = GetEngine()->GetTypeInfoById(typeId);
+								if (typeInfo->GetName() == "jjPLAYER"_s) {
+									jjPLAYER* p = GetPlayerBackingStore(player);
+									ctx->SetArgObject(0, p);
+								}
+							}
+						}
+
+						std::int32_t r = ctx->Execute();
+						if (r == asEXECUTION_EXCEPTION) {
+							AS_LOG_EXCEPTION(ctx);
+						}
+
+						GetEngine()->ReturnContext(ctx);
+						OnAfterScriptCall();
+					}
+				}
+			}
+		}
+
+		// Push any script-modified jjLAYER properties into the engine layer descriptions (no-op if no jjLayers accessed)
+		SyncLayerProperties();
+		// jjWaterInteraction and jjWaterLighting are plain properties, scripts change them at any time
+		_levelHandler->_waterInteraction = (waterInteraction == Legacy::waterInteraction_LOWGRAVITY ? WaterInteraction::LowGravity : WaterInteraction::Swim);
+		_levelHandler->_waterLighting = (waterLightMode == LegacyWaterLightingGlobal ? Formats::LevelSettingsChunk::WaterLighting::Global
+			: (waterLightMode == LegacyWaterLightingLagunicus ? Formats::LevelSettingsChunk::WaterLighting::Depth : Formats::LevelSettingsChunk::WaterLighting::None));
+	}
+
+	void LevelScriptLoader::ApplyLevelSettings()
+	{
+		using Formats::LevelSettingsChunk;
+
+		// The level handler applied them already, the script reads them as JJ2+ has them
+		const LevelSettingsChunk::Settings& settings = _levelHandler->_levelSettings;
+		warpsTransmuteCoins = settings.WarpsTransmuteCoins;
+		delayGeneratedCrateOrigins = settings.DelayGeneratedCrateOrigins;
+		_waterChangeSpeed = settings.WaterChangeSpeed / 70.0f;
+		switch (settings.Movement) {
+			case LevelSettingsChunk::WaterMovement::Swim: waterInteraction = Legacy::waterInteraction_SWIM; break;
+			case LevelSettingsChunk::WaterMovement::LowGravity: waterInteraction = Legacy::waterInteraction_LOWGRAVITY; break;
+			default: waterInteraction = Legacy::waterInteraction_POSITIONBASED; break;
+		}
+		switch (settings.Lighting) {
+			case LevelSettingsChunk::WaterLighting::Global: waterLightMode = LegacyWaterLightingGlobal; break;
+			case LevelSettingsChunk::WaterLighting::Depth: waterLightMode = LegacyWaterLightingLagunicus; break;
+			default: waterLightMode = LegacyWaterLightingNone; break;
+		}
+		// The number of the layer in the original game, 1 in front of all of them, a number of no layer hides the water
+		if (settings.WaterLayer == LevelSettingsChunk::WaterHidden) {
+			_waterLayer = -1;
+		} else if (settings.WaterLayer == LevelSettingsChunk::WaterInFront) {
+			_waterLayer = 1;
+		} else {
+			auto* tileMap = _levelHandler->TileMap();
+			std::uint8_t number = (tileMap != nullptr ? tileMap->GetLayerOriginalNumber(settings.WaterLayer) : 0);
+			_waterLayer = (number != 0 ? number : 1);
+		}
+	}
+
+	void LevelScriptLoader::SetWaterColors(const Vector3f& top, const Vector3f& bottom)
+	{
+		_levelHandler->_waterColorTop = top;
+		_levelHandler->_waterColorBottom = bottom;
+	}
+
+	void LevelScriptLoader::OnLevelCallback(Actors::ActorBase* initiator, uint8_t* eventParams)
+	{
+		std::uint32_t callbackId = eventParams[0];
+		if (!_enabledCallbacks[callbackId]) {
+			return;
+		}
+
+		if (eventParams[2]) { // Vanish
+			_enabledCallbacks.reset(callbackId);
+		}
+
+		char funcName[32];
+		std::size_t length = formatInto(funcName, "onFunction{}", callbackId);
+		funcName[length] = '\0';
+
+		asIScriptFunction* func = GetMainModule()->GetFunctionByName(funcName);
+		if (func != nullptr) {
+			OnBeforeScriptCall();
+			asIScriptContext* ctx = GetEngine()->RequestContext();
+
+			ctx->Prepare(func);
+
+			std::int32_t paramIdx = 0;
+			std::int32_t typeId = 0;
+			if (func->GetParam(paramIdx, &typeId) >= 0) {
+				if ((typeId & (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) == (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) {
+					asITypeInfo* typeInfo = GetEngine()->GetTypeInfoById(typeId);
+					if (typeInfo->GetName() == "jjPLAYER"_s) {
+						if (auto* player = runtime_cast<Actors::Player>(initiator)) {
+							jjPLAYER* p = GetPlayerBackingStore(player);
+							ctx->SetArgObject(0, p);
+						} else {
+							// Player is required but wasn't provided
+							GetEngine()->ReturnContext(ctx);
+							OnAfterScriptCall();
+							return;
+						}
+					}
+					paramIdx++;
+				}
+			}
+			if (func->GetParam(paramIdx, &typeId) >= 0) {
+				if (typeId == asTYPEID_BOOL || typeId == asTYPEID_INT8 || typeId == asTYPEID_UINT8) {
+					// The first argument of a function without a player (onFunction1(bool))
+					ctx->SetArgByte(paramIdx, eventParams[1]);
+					paramIdx++;
+				}
+			}
+
+			std::int32_t r = ctx->Execute();
+			if (r == asEXECUTION_EXCEPTION) {
+				AS_LOG_EXCEPTION(ctx);
+			}
+
+			GetEngine()->ReturnContext(ctx);
+			OnAfterScriptCall();
+			return;
+		}
+
+		LOGW("Callback function \"{}\" was not found in the script", funcName);
+	}
+
+	bool LevelScriptLoader::OnDraw(UI::HUD* hud, Actors::Player* player, const Rectf& view, DrawType type)
+	{
+		asIScriptFunction* func;
+		switch (type) {
+			case DrawType::WeaponAmmo: func = _onDrawAmmo; break;
+			case DrawType::Health: func = _onDrawHealth; break;
+			case DrawType::Lives: func = _onDrawLives; break;
+			case DrawType::PlayerTimer: func = _onDrawPlayerTimer; break;
+			case DrawType::Score: func = _onDrawScore; break;
+			case DrawType::GameModeHUD: func = _onDrawGameModeHUD; break;
+			default: func = nullptr; break;
+		}
+
+		bool overrideDraw = false;
+		if (func != nullptr) {
+			// TODO: Move this somewhere
+			checkedMaxSubVideoWidth = (_maxResolution.X > 0 ? _maxResolution.X : (std::int32_t)view.W);
+			checkedMaxSubVideoHeight = (_maxResolution.Y > 0 ? _maxResolution.Y : (std::int32_t)view.H);
+			realVideoW = (std::int32_t)view.W;
+			realVideoH = (std::int32_t)view.H;
+			subVideoW = (std::int32_t)view.W;
+			subVideoH = (std::int32_t)view.H;
+
+			// The draws of every hook of the HUD in a frame, so each is drawn over the ones before it
+			std::uint32_t frame = theApplication().GetFrameCount();
+			bool firstInFrame = (_canvasFrame != frame);
+			if (firstInFrame || _canvasHud != hud) {
+				_canvasFrame = frame;
+				_canvasHud = hud;
+				_canvasDrawCount = 0;
+			}
+
+			// The objects don't change between the hooks of the HUD in a frame, only by what the scripts write, which their
+			// views keep - so they're pulled only before the first one
+			if (firstInFrame) {
+				OnBeforeScriptCall();
+			}
+			asIScriptContext* ctx = GetEngine()->RequestContext();
+
+			ctx->Prepare(func);
+
+			jjPLAYER* p = GetPlayerBackingStore(player);
+			ctx->SetArgObject(0, p);
+			jjCANVAS* canvasWrapper = new(asAllocMem(sizeof(jjCANVAS))) jjCANVAS(hud, Vector2f(view.X, view.Y), view.W, &_canvasDrawCount,
+				UI::HUD::MainLayer, UI::HUD::FontLayer - 1); // TODO: Cache this object ???
+			ctx->SetArgObject(1, canvasWrapper);
+
+			std::int32_t r = ctx->Execute();
+			if (r == asEXECUTION_FINISHED) {
+				overrideDraw = (ctx->GetReturnByte() != 0);
+			} else if (r == asEXECUTION_EXCEPTION) {
+				AS_LOG_EXCEPTION(ctx);
+			}
+
+			GetEngine()->ReturnContext(ctx);
+			OnAfterScriptCall();
+
+			// TODO
+			asFreeMem(canvasWrapper);
+		}
+
+		return overrideDraw;
+	}
+
+	void LevelScriptLoader::OnDrawLayers(UI::Canvas* canvas)
+	{
+		auto tileMap = _levelHandler->TileMap();
+		const Viewport* viewport = RenderResources::GetCurrentViewport();
+		if (tileMap == nullptr || viewport == nullptr) {
+			return;
+		}
+		Actors::Player* player = nullptr;
+		for (auto& playerViewport : _levelHandler->_assignedViewports) {
+			if (playerViewport->_view.get() == viewport) {
+				player = runtime_cast<Actors::Player>(playerViewport->_targetActor);
+				break;
+			}
+		}
+		if (player == nullptr) {
+			return;
+		}
+
+		// As JJ2+, from the back to the front, the layers placed for the view as they're drawn (see Tiles::TileMap::OnDraw())
+		Rectf view = viewport->GetCullingRect();
+		asIScriptContext* ctx = nullptr;
+		for (std::int32_t number = 8; number >= 1; number--) {
+			asIScriptFunction* func = _onDrawLayer[number - 1];
+			std::int32_t index = GetLayerIndex(number);
+			// As measured in JJ2+, a layer out of the order or without `hasTiles` doesn't call its hook
+			if (func == nullptr || index < 0 || index >= std::int32_t(tileMap->_layers.size()) || !tileMap->_layers[index].Visible) {
+				continue;
+			}
+
+			// In front of the tiles of the layer, behind what's drawn on the layer (see GetLayerDrawZ()) - the sprite layer
+			// has the objects in front
+			std::uint16_t firstLayer = std::uint16_t(tileMap->_layers[index].Description.Depth + 1);
+			std::uint16_t lastLayer = std::uint16_t(number == 4 ? ILevelHandler::SpritePlaneZ - 1 : std::max<std::int32_t>(GetLayerDrawZ(number) - 1, firstLayer));
+			std::uint16_t drawCount = 0;
+			jjCANVAS layerCanvas(canvas, tileMap->GetGameplayLayerOrigin(index, view), view.W, &drawCount, firstLayer, lastLayer);
+
+			if (ctx == nullptr) {
+				OnBeforeScriptCall();
+				ctx = GetEngine()->RequestContext();
+			}
+			ctx->Prepare(func);
+			ctx->SetArgObject(0, GetPlayerBackingStore(player));
+			ctx->SetArgObject(1, &layerCanvas);
+			_drawingLayers = true;
+			if (ctx->Execute() == asEXECUTION_EXCEPTION) {
+				AS_LOG_EXCEPTION(ctx);
+			}
+			_drawingLayers = false;
+			if (number == 8) {
+				ApplyUseLayer8Speeds();
+			}
+		}
+		if (ctx != nullptr) {
+			GetEngine()->ReturnContext(ctx);
+			OnAfterScriptCall();
+		}
+	}
+
+	void LevelScriptLoader::SetUseLayer8Speeds(bool value)
+	{
+		_useLayer8Speeds = value;
+		if (!_drawingLayers) {
+			ApplyUseLayer8Speeds();
+		}
+	}
+
+	void LevelScriptLoader::ApplyUseLayer8Speeds()
+	{
+		auto tileMap = _levelHandler->TileMap();
+		std::int32_t index = GetLayerIndex(8);
+		if (tileMap == nullptr || index < 0 || index >= std::int32_t(tileMap->_layers.size())) {
+			return;
+		}
+		auto& description = tileMap->_layers[index].Description;
+		if (_layer8Fixed < 0) {
+			_layer8Fixed = (description.SpeedModelX == Tiles::LayerSpeedModel::AlwaysOnTop &&
+				description.SpeedModelY == Tiles::LayerSpeedModel::AlwaysOnTop ? 1 : 0);
+		}
+		if (_layer8Fixed != 0) {
+			Tiles::LayerSpeedModel model = (_useLayer8Speeds ? Tiles::LayerSpeedModel::Default : Tiles::LayerSpeedModel::AlwaysOnTop);
+			description.SpeedModelX = model;
+			description.SpeedModelY = model;
+		}
+	}
+
+	bool LevelScriptLoader::GetPlayerTimer(Actors::Player* player, float& secondsLeft, bool& isPaused) const
+	{
+		auto it = _playerBackingStore.find(player->GetPlayerIndex());
+		if (it == _playerBackingStore.end() || it->second->_timerState == 0) { // STOPPED
+			return false;
+		}
+		secondsLeft = std::max(it->second->_timerLeft, 0.0f) / FrameTimer::FramesPerSecond;
+		isPaused = (it->second->_timerState == 2); // PAUSED
+		return true;
+	}
+
+	void LevelScriptLoader::OnPlayerDied(Actors::Player* player, Actors::ActorBase* collider)
+	{
+		auto it = _playerBackingStore.find(player->GetPlayerIndex());
+		if (it != _playerBackingStore.end()) {
+			if (!it->second->_timerPersists) {
+				it->second->_timerState = 0; // STOPPED
+			}
+			it->second->LeaveBossFight();
+		}
+		// JJ2+ lets a freeze of the camera go on death, an online game doesn't go back to a checkpoint, which does it too
+		_levelHandler->OverrideCameraView(player, CameraOverride::Follow, 0.0f, CameraOverride::Follow, 0.0f, false, true);
+
+		asIScriptFunction* func = GetMainModule()->GetFunctionByName("onRoast");
+		if (func != nullptr) {
+			OnBeforeScriptCall();
+			asIScriptContext* ctx = GetEngine()->RequestContext();
+
+			ctx->Prepare(func);
+
+			std::int32_t typeId = 0;
+			if (func->GetParam(0, &typeId) >= 0) {
+				if ((typeId & (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) == (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) {
+					asITypeInfo* typeInfo = GetEngine()->GetTypeInfoById(typeId);
+					if (typeInfo->GetName() == "jjPLAYER"_s) {
+						jjPLAYER* p = GetPlayerBackingStore(player);
+						ctx->SetArgObject(0, p);
+					}
+				}
+			}
+			if (func->GetParam(1, &typeId) >= 0) {
+				if ((typeId & (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) == (asTYPEID_OBJHANDLE | asTYPEID_APPOBJECT)) {
+					asITypeInfo* typeInfo = GetEngine()->GetTypeInfoById(typeId);
+					if (typeInfo->GetName() == "jjPLAYER"_s) {
+						if (auto* killer = runtime_cast<Actors::Player>(collider)) {
+							jjPLAYER* p = GetPlayerBackingStore(killer);
+							ctx->SetArgObject(1, p);
+						} else {
+							ctx->SetArgObject(1, nullptr);
+						}
+					}
+				}
+			}
+
+			std::int32_t r = ctx->Execute();
+			if (r == asEXECUTION_EXCEPTION) {
+				AS_LOG_EXCEPTION(ctx);
+			}
+
+			GetEngine()->ReturnContext(ctx);
+			OnAfterScriptCall();
+		}
+	}
+
+	void LevelScriptLoader::RegisterBuiltInFunctions(asIScriptEngine* engine)
+	{
+		RegisterMath(engine);
+		RegisterRef(engine);
+		RegisterString(engine);
+		RegisterArray(engine);
+		RegisterDictionary(engine);
+#if defined(WITH_IMGUI)
+		RegisterImGuiBindings(engine);
+#endif
+
+		// Math functions
+		int r;
+		/** @brief Cosine of an angle given in radians */
+		r = engine->RegisterGlobalFunction("float cos(float)", asFUNCTIONPR(cosf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/** @brief Sine of an angle given in radians */
+		r = engine->RegisterGlobalFunction("float sin(float)", asFUNCTIONPR(sinf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/** @brief Tangent of an angle given in radians */
+		r = engine->RegisterGlobalFunction("float tan(float)", asFUNCTIONPR(tanf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		/**
+		 * @brief Arc cosine in radians
+		 *
+		 * Returns an angle in the range 0 to pi. The argument must be in the range -1 to 1, otherwise the result is NaN.
+		 */
+		r = engine->RegisterGlobalFunction("float acos(float)", asFUNCTIONPR(acosf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Arc sine in radians
+		 *
+		 * Returns an angle in the range -pi/2 to pi/2. The argument must be in the range -1 to 1, otherwise the result is NaN.
+		 */
+		r = engine->RegisterGlobalFunction("float asin(float)", asFUNCTIONPR(asinf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Arc tangent in radians
+		 *
+		 * Returns an angle in the range -pi/2 to pi/2.
+		 * @see @ref atan2()
+		 */
+		r = engine->RegisterGlobalFunction("float atan(float)", asFUNCTIONPR(atanf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Angle of a direction vector in radians
+		 *
+		 * Takes the Y component first and the X component second, as in C. Uses the signs of both to pick
+		 * the quadrant, so the result covers the full range -pi to pi.
+		 */
+		r = engine->RegisterGlobalFunction("float atan2(float, float)", asFUNCTIONPR(atan2f, (float, float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		/** @brief Hyperbolic cosine */
+		r = engine->RegisterGlobalFunction("float cosh(float)", asFUNCTIONPR(coshf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/** @brief Hyperbolic sine */
+		r = engine->RegisterGlobalFunction("float sinh(float)", asFUNCTIONPR(sinhf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/** @brief Hyperbolic tangent */
+		r = engine->RegisterGlobalFunction("float tanh(float)", asFUNCTIONPR(tanhf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		/**
+		 * @brief Natural (base e) logarithm
+		 *
+		 * Zero gives negative infinity, negative values give NaN.
+		 */
+		r = engine->RegisterGlobalFunction("float log(float)", asFUNCTIONPR(logf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Base 10 logarithm
+		 *
+		 * Zero gives negative infinity, negative values give NaN.
+		 */
+		r = engine->RegisterGlobalFunction("float log10(float)", asFUNCTIONPR(log10f, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		/**
+		 * @brief Raises a number to a power
+		 *
+		 * Takes the base first and the exponent second. A negative base with a non-integer exponent gives NaN.
+		 */
+		r = engine->RegisterGlobalFunction("float pow(float, float)", asFUNCTIONPR(powf, (float, float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Square root
+		 *
+		 * Negative values give NaN.
+		 */
+		r = engine->RegisterGlobalFunction("float sqrt(float)", asFUNCTIONPR(sqrtf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		/** @brief Rounds up to the nearest whole number */
+		r = engine->RegisterGlobalFunction("float ceil(float)", asFUNCTIONPR(ceilf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/** @brief Absolute value of a floating-point number */
+		r = engine->RegisterGlobalFunction("float abs(float)", asFUNCTIONPR(fabsf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/** @brief Rounds down to the nearest whole number */
+		r = engine->RegisterGlobalFunction("float floor(float)", asFUNCTIONPR(floorf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Fractional part of a number
+		 *
+		 * Removes the whole part and keeps the sign, so `fraction(2.75)` is `0.75` and `fraction(-2.75)` is `-0.75`.
+		 */
+		r = engine->RegisterGlobalFunction("float fraction(float)", asFUNCTIONPR(asFractionf, (float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		/**
+		 * @brief Returns whether two floating-point numbers are nearly equal
+		 *
+		 * Takes the two values and an optional tolerance. Equal values always match. If either value is
+		 * zero, the absolute difference is compared to the tolerance. Otherwise the test is relative:
+		 * the difference divided by the sum of both absolute values must be less than the tolerance.
+		 */
+		r = engine->RegisterGlobalFunction("bool closeTo(float, float, float = 0.00001f)", asFUNCTION(asCloseTo), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Returns whether two double-precision numbers are nearly equal
+		 *
+		 * Same test as the `float` overload, with a smaller default tolerance.
+		 */
+		r = engine->RegisterGlobalFunction("bool closeTo(double, double, double = 0.0000000001)", asFUNCTION(asCloseToDouble), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Reinterprets 32 bits as a `float`
+		 *
+		 * The bits are taken as an IEEE 754 single-precision number without any numeric conversion.
+		 * @see @ref fpToIEEE()
+		 */
+		r = engine->RegisterGlobalFunction("float fpFromIEEE(uint)", asFUNCTION(asFloatFromIEEE), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Raw IEEE 754 bits of a `float`
+		 *
+		 * Returns the bit pattern of the number unchanged, not its numeric value.
+		 * @see @ref fpFromIEEE()
+		 */
+		r = engine->RegisterGlobalFunction("uint fpToIEEE(float)", asFUNCTION(asFloatToIEEE), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Reinterprets 64 bits as a `double`
+		 *
+		 * The bits are taken as an IEEE 754 double-precision number without any numeric conversion.
+		 * @see @ref fpToIEEE()
+		 */
+		r = engine->RegisterGlobalFunction("double fpFromIEEE(uint64)", asFUNCTION(asDoubleFromIEEE), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		/**
+		 * @brief Raw IEEE 754 bits of a `double`
+		 *
+		 * Returns the bit pattern of the number unchanged, not its numeric value.
+		 * @see @ref fpFromIEEE()
+		 */
+		r = engine->RegisterGlobalFunction("uint64 fpToIEEE(double)", asFUNCTION(asDoubleToIEEE), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		// Needs the array type, so it can't be part of RegisterString()
+		RegisterStringUtils(engine);
+	}
+
+	void LevelScriptLoader::RegisterLegacyFunctions(asIScriptEngine* engine)
+	{
+		// JJ2+ Declarations (provided by JJ2+ team on 2023/01/06), registered by the parts of the API in Legacy/ - in this
+		// order, a type has to be registered before what uses it
+		RegisterLegacyGame(engine);
+		RegisterLegacyPlayer(engine);
+		RegisterLegacyScreen(engine);
+		RegisterLegacyLayerGlobals(engine);
+		RegisterLegacyPalette(engine);
+		RegisterLegacyCanvas(engine);
+		RegisterLegacyTexturedBackground(engine);
+		RegisterLegacyLevel(engine);
+		RegisterLegacySound(engine);
+		RegisterLegacyCharacters(engine);
+		RegisterLegacyObjects(engine);
+		RegisterLegacyParticles(engine);
+		RegisterLegacyStream(engine);
+		RegisterLegacyAnimations(engine);
+		RegisterLegacyPixelMaps(engine);
+		RegisterLegacyLayers(engine);
+		RegisterLegacyPlayerDraw(engine);
+		RegisterLegacyEnumValues(engine);
+		RegisterLegacyMlle(engine);
+	}
+
+	void LevelScriptLoader::RegisterStandardFunctions(asIScriptEngine* engine, asIScriptModule* module)
+	{
+		int r;
+		r = engine->RegisterGlobalFunction("int Random()", asFUNCTIONPR(asRandom, (), int), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("int Random(int)", asFUNCTIONPR(asRandom, (int), int), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("float Random(float, float)", asFUNCTIONPR(asRandom, (float, float), float), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		r = engine->RegisterGlobalFunction("void Print(const string &in)", asFUNCTION(asScript), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		r = engine->RegisterGlobalFunction("uint8 get_Difficulty()", asFUNCTION(asGetDifficulty), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("bool get_IsReforged()", asFUNCTION(asIsReforged), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("int get_LevelWidth()", asFUNCTION(asGetLevelWidth), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("int get_LevelHeight()", asFUNCTION(asGetLevelHeight), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("float get_ElapsedFrames()", asFUNCTION(asGetElapsedFrames), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("float get_AmbientLight()", asFUNCTION(asGetAmbientLight), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void set_AmbientLight(float)", asFUNCTION(asSetAmbientLight), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("float get_WaterLevel()", asFUNCTION(asGetWaterLevel), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void set_WaterLevel(float)", asFUNCTION(asSetWaterLevel), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		r = engine->RegisterGlobalFunction("void PreloadMetadata(const string &in)", asFUNCTION(asPreloadMetadata), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void RegisterSpawnable(int, const string &in)", asFUNCTION(asRegisterSpawnable), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void Spawn(int, int, int)", asFUNCTION(asSpawnEvent), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void Spawn(int, int, int, const array<uint8> &in)", asFUNCTION(asSpawnEventParams), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void Spawn(const string &in, int, int)", asFUNCTION(asSpawnType), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void Spawn(const string &in, int, int, const array<uint8> &in)", asFUNCTION(asSpawnTypeParams), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		r = engine->RegisterGlobalFunction("void ChangeLevel(int, const string &in = string())", asFUNCTION(asChangeLevel), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		//r = engine->RegisterGlobalFunction("void MusicPlay(const string &in)", asFUNCTION(asMusicPlay), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void ShowLevelText(const string &in)", asFUNCTION(asShowLevelText), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+		r = engine->RegisterGlobalFunction("void SetWeather(uint8, uint8)", asFUNCTION(asSetWeather), asCALL_CDECL); RETURN_ASSERT(r >= 0);
+
+		// Game-specific classes, the base classes of actors are declared in script code (see OnAddGameSections())
+		ScriptActorWrapper::RegisterFactory(engine);
+		ScriptPlayerWrapper::RegisterFactory(engine);
+	}
+
+	void LevelScriptLoader::OverridePlayerInput(Actors::Player* player, PlayerAction action, bool value)
+	{
+		if (player == nullptr) {
+			return;
+		}
+
+		// `_playerInputs` is only as wide as the local control schemes, but a multiplayer player index comes
+		// from MpLevelHandler::FindFreePlayerId() and is not bounded by that at all - writing at such an index
+		// would run off the end of the array. Remote players have no local input state to override anyway.
+		std::int32_t playerIndex = player->GetPlayerIndex();
+		if (playerIndex < 0 || playerIndex >= ControlScheme::MaxSupportedPlayers) {
+			return;
+		}
+
+		// Kept until the next tick, the frames without one are applied it again (see ApplyInputOverrides())
+		std::uint64_t bit = (1ull << (std::int32_t)action);
+		_inputOverrideMask[playerIndex] |= bit;
+		if (value) {
+			_inputOverrideValue[playerIndex] |= bit;
+		} else {
+			_inputOverrideValue[playerIndex] &= ~bit;
+		}
+		ApplyInputOverrides(playerIndex);
+	}
+
+	void LevelScriptLoader::ApplyInputOverrides(std::int32_t playerIndex)
+	{
+		std::uint64_t mask = _inputOverrideMask[playerIndex];
+		if (mask == 0) {
+			return;
+		}
+
+		// Written straight into the state the input was collected into, rather than kept as a separate
+		// override: the collection happens once at the start of the frame and everything downstream
+		// (PlayerActionPressed(), PlayerActionHit(), PlayerHorizontalMovement()) reads it from here, so a
+		// script tick that runs afterwards is simply the last word on what was pressed. It also means the
+		// press/release edges keep working, because next frame's PressedActionsLast comes from this.
+		auto& input = _levelHandler->_playerInputs[playerIndex];
+		input.PressedActions = (input.PressedActions & ~mask) | (_inputOverrideValue[playerIndex] & mask);
+
+		// The directions are also read as an axis, which is what the movement code actually uses, so the two
+		// representations have to be kept in step. Both directions are re-read from the bitmask: a script that
+		// releases one direction while the other is still held ("p.keyRight = true; p.keyLeft = false;") would
+		// otherwise zero the whole axis and stop the player dead, and the outcome would depend on the order the
+		// two properties were assigned.
+		auto isPressed = [&input](PlayerAction action) {
+			return ((input.PressedActions & (1ull << (std::int32_t)action)) != 0);
+		};
+		auto isOverridden = [mask](PlayerAction action) {
+			return ((mask & (1ull << (std::int32_t)action)) != 0);
+		};
+		if (isOverridden(PlayerAction::Left) || isOverridden(PlayerAction::Right)) {
+			input.RequiredMovement.X = (isPressed(PlayerAction::Right) ? 1.0f : (isPressed(PlayerAction::Left) ? -1.0f : 0.0f));
+		}
+		if (isOverridden(PlayerAction::Up) || isOverridden(PlayerAction::Down)) {
+			input.RequiredMovement.Y = (isPressed(PlayerAction::Down) ? 1.0f : (isPressed(PlayerAction::Up) ? -1.0f : 0.0f));
+		}
+	}
+
+	jjPLAYER* LevelScriptLoader::GetPlayerBackingStore(Actors::Player* player)
+	{
+		auto it = _playerBackingStore.find(player->GetPlayerIndex());
+		if (it != _playerBackingStore.end()) {
+			// Not to an actor that left, which its bullets keep alive for a while (see OnPlayerRemoved())
+			if (it->second->_player != player && !player->GetState(Actors::ActorState::IsDestroyed)) {
+				it->second->Rebind(player);
+			}
+			it->second->SyncPropertiesToBackingStore();
+			return it->second.get();
+		}
+
+		Actors::Player* bound = (player->GetState(Actors::ActorState::IsDestroyed) ? nullptr : player);
+		auto [result, success] = _playerBackingStore.emplace(player->GetPlayerIndex(), std::make_unique<jjPLAYER>(this, bound));
+		DEATH_DEBUG_ASSERT(success);
+		result->second->SyncPropertiesToBackingStore();
+		return result->second.get();
+	}
+
+	void LevelScriptLoader::OnPlayerRemoved(Actors::Player* player)
+	{
+		// Scripts may keep the handle, it stays as an absent player
+		auto it = _playerBackingStore.find(player->GetPlayerIndex());
+		if (it != _playerBackingStore.end() && it->second->_player == player) {
+			it->second->Rebind(nullptr);
+		}
+	}
+
+	jjPLAYER* LevelScriptLoader::GetPlayerBackingStore(std::int32_t playerID)
+	{
+		if (Actors::Player* player = GetPlayerByScriptID(playerID)) {
+			return GetPlayerBackingStore(player);
+		}
+
+		// On a client, a player of another machine as scripts read it (the bullets of its sword follow it)
+		if (playerID >= 0 && playerID < UINT8_MAX && GetRemotePlayerActor(playerID) != nullptr) {
+			auto it = _remotePlayerBackingStore.find(std::uint8_t(playerID));
+			if (it == _remotePlayerBackingStore.end()) {
+				it = _remotePlayerBackingStore.emplace(std::uint8_t(playerID), std::make_unique<jjPLAYER>(this, nullptr)).first;
+				it->second->SetRemotePlayer(playerID);
+			} else {
+				it->second->RefreshRemotePlayer();
+			}
+			return it->second.get();
+		}
+
+		// Scripts go through all the players in `jjPlayers` and check `isActive`, so a missing one can't be null - each number
+		// keeps what a script gives it (furs of rabbits it draws)
+		if (playerID >= 0 && playerID < std::int32_t(arraySize(_absentPlayers))) {
+			if (_absentPlayers[playerID] == nullptr) {
+				_absentPlayers[playerID] = std::make_unique<jjPLAYER>(this, nullptr);
+			}
+			return _absentPlayers[playerID].get();
+		}
+		if (_absentPlayer == nullptr) {
+			_absentPlayer = std::make_unique<jjPLAYER>(this, nullptr);
+		}
+		return _absentPlayer.get();
+	}
+
+	jjPLAYER* LevelScriptLoader::GetLocalPlayerBackingStore(std::int32_t localIndex)
+	{
+		for (Actors::Player* player : _levelHandler->_players) {
+			if (IsLocalPlayer(player) && localIndex-- == 0) {
+				return GetPlayerBackingStore(player);
+			}
+		}
+		return GetPlayerBackingStore(-1);
+	}
+
+	std::int32_t LevelScriptLoader::GetLocalPlayerCount() const
+	{
+		std::int32_t count = 0;
+		for (Actors::Player* player : _levelHandler->_players) {
+			if (IsLocalPlayer(player)) {
+				count++;
+			}
+		}
+		// Never 0 as in JJ2+, scripts size arrays by it (a client's player comes later, a dedicated server has none)
+		if (count == 0) {
+			count = 1;
+		}
+		return count;
+	}
+
+	Actors::Player* LevelScriptLoader::GetPlayerByScriptID(std::int32_t playerID) const
+	{
+		if (playerID < 0) {
+			return nullptr;
+		}
+		for (Actors::Player* player : _levelHandler->_players) {
+			if (GetScriptPlayerID(player) == playerID) {
+				return player;
+			}
+		}
+		return nullptr;
+	}
+
+	Actors::ActorBase* LevelScriptLoader::CreateActorInstance(StringView typeName)
+	{
+		auto nullTerminatedTypeName = String::nullTerminatedView(typeName);
+
+		// Create an instance of the ActorBase script class that inherits from the ScriptActorWrapper C++ class
+		asITypeInfo* typeInfo = GetMainModule()->GetTypeInfoByName(nullTerminatedTypeName.data());
+		if (typeInfo == nullptr) {
+			return nullptr;
+		}
+
+		asIScriptObject* obj = static_cast<asIScriptObject*>(GetEngine()->CreateScriptObject(typeInfo));
+
+		// Get the pointer to the C++ side of the ActorBase class
+		ScriptActorWrapper* obj2 = *static_cast<ScriptActorWrapper**>(obj->GetAddressOfProperty(0));
+
+		// Increase the reference count to the C++ object, as this is what will be used to control the life time of the object from the application side 
+		obj2->AddRef();
+
+		// Release the reference to the script side
+		obj->Release();
+
+		return obj2;
+	}
+
+	ArrayView<Actors::Player* const> LevelScriptLoader::GetPlayers() const
+	{
+		return _levelHandler->_players;
+	}
+
+	uint8_t LevelScriptLoader::asGetDifficulty()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		return (uint8_t)_this->_levelHandler->_difficulty;
+	}
+
+	bool LevelScriptLoader::asIsReforged()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		return (uint8_t)_this->_levelHandler->_isReforged;
+	}
+
+	int LevelScriptLoader::asGetLevelWidth()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		return _this->_levelHandler->_tileMap->GetLevelBounds().X;
+	}
+
+	int LevelScriptLoader::asGetLevelHeight()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		return _this->_levelHandler->_tileMap->GetLevelBounds().Y;
+	}
+
+	float LevelScriptLoader::asGetElapsedFrames()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		return _this->_levelHandler->_elapsedFrames;
+	}
+
+	float LevelScriptLoader::asGetAmbientLight()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		// TODO: Viewports
+		return _this->_levelHandler->_defaultAmbientLight.W;
+	}
+
+	void LevelScriptLoader::asSetAmbientLight(float value)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		// TODO: Viewports
+		_this->_levelHandler->_defaultAmbientLight.W = value;
+	}
+
+	float LevelScriptLoader::asGetWaterLevel()
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		return _this->_levelHandler->_waterLevel;
+	}
+
+	void LevelScriptLoader::asSetWaterLevel(float value)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		_this->_levelHandler->_waterLevel = value;
+	}
+
+	void LevelScriptLoader::asPreloadMetadata(const String& path)
+	{
+		ContentResolver::Get().PreloadMetadataAsync(path);
+	}
+
+	void LevelScriptLoader::asRegisterSpawnable(std::int32_t eventType, const String& typeName)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+
+		asITypeInfo* typeInfo = _this->GetMainModule()->GetTypeInfoByName(typeName.data());
+		if (typeInfo == nullptr) {
+			return;
+		}
+
+		bool added = _this->_eventTypeToTypeInfo.emplace(eventType, typeInfo).second;
+		if (added) {
+			_this->_levelHandler->EventSpawner()->RegisterSpawnable((EventType)eventType, asRegisterSpawnableCallback);
+		}
+	}
+
+	std::shared_ptr<Actors::ActorBase> LevelScriptLoader::asRegisterSpawnableCallback(const Actors::ActorActivationDetails& details)
+	{
+		if (auto* levelHandler = runtime_cast<LevelHandler>(details.LevelHandler)) {
+			auto _this = levelHandler->_scripts.get();
+			// Spawn() function with custom event cannot be used in OnLevelLoad(), because _scripts is not assigned yet
+			if (_this != nullptr) {
+				auto it = _this->_eventTypeToTypeInfo.find((int)details.Type);
+				if (it != _this->_eventTypeToTypeInfo.end()) {
+					asIScriptObject* obj = static_cast<asIScriptObject*>(_this->GetEngine()->CreateScriptObject(it->second));
+					ScriptActorWrapper* obj2 = *static_cast<ScriptActorWrapper**>(obj->GetAddressOfProperty(0));
+					obj2->AddRef();
+					obj->Release();
+					obj2->OnActivated(details);
+					return std::shared_ptr<Actors::ActorBase>(obj2);
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	void LevelScriptLoader::asSpawnEvent(std::int32_t eventType, std::int32_t x, std::int32_t y)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+
+		uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] { };
+		auto actor = _this->_levelHandler->EventSpawner()->SpawnEvent((EventType)eventType, spawnParams, Actors::ActorState::None, Vector3i(x, y, ILevelHandler::MainPlaneZ));
+		if (actor != nullptr) {
+			_this->_levelHandler->AddActor(actor);
+		}
+	}
+
+	void LevelScriptLoader::asSpawnEventParams(std::int32_t eventType, std::int32_t x, std::int32_t y, const CScriptArray& eventParams)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+
+		uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] { };
+		int size = eventParams.GetSize();
+		std::memcpy(spawnParams, eventParams.At(0), size);
+
+		auto actor = _this->_levelHandler->EventSpawner()->SpawnEvent((EventType)eventType, spawnParams, Actors::ActorState::None, Vector3i(x, y, ILevelHandler::MainPlaneZ));
+		if (actor != nullptr) {
+			_this->_levelHandler->AddActor(actor);
+		}
+	}
+
+	void LevelScriptLoader::asSpawnType(const String& typeName, std::int32_t x, std::int32_t y)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+
+		auto actor = _this->CreateActorInstance(typeName);
+		if (actor == nullptr) {
+			return;
+		}
+
+		uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] { };
+		actor->OnActivated(Actors::ActorActivationDetails(
+			_this->_levelHandler,
+			Vector3i(x, y, ILevelHandler::MainPlaneZ),
+			spawnParams
+		));
+		_this->_levelHandler->AddActor(std::shared_ptr<Actors::ActorBase>(actor));
+	}
+
+	void LevelScriptLoader::asSpawnTypeParams(const String& typeName, std::int32_t x, std::int32_t y, const CScriptArray& eventParams)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+
+		auto actor = _this->CreateActorInstance(typeName);
+		if (actor == nullptr) {
+			return;
+		}
+
+		uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] { };
+		int size = eventParams.GetSize();
+		std::memcpy(spawnParams, eventParams.At(0), size);
+
+		actor->OnActivated(Actors::ActorActivationDetails(
+			_this->_levelHandler,
+			Vector3i(x, y, ILevelHandler::MainPlaneZ),
+			spawnParams
+		));
+		_this->_levelHandler->AddActor(std::shared_ptr<Actors::ActorBase>(actor));
+	}
+
+	void LevelScriptLoader::asChangeLevel(std::int32_t exitType, const String& path)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		_this->_levelHandler->BeginLevelChange(nullptr, (ExitType)exitType, path);
+	}
+
+	void LevelScriptLoader::asShowLevelText(const String& text)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		_this->_levelHandler->ShowLevelText(text);
+	}
+
+	void LevelScriptLoader::asSetWeather(std::uint8_t weatherType, std::uint8_t intensity)
+	{
+		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		_this->_levelHandler->SetWeather((WeatherType)weatherType, intensity);
+	}
+}
+
+#endif

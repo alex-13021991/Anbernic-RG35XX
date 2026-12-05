@@ -1,0 +1,16 @@
+{
+  "libstdc++.so.6": "2.35",
+  "libogg.so.0": "2.4",
+  "libatomic.so.1": "2.4",
+  "libopenal.so.1": "2.34",
+  "libcrypto.so.1.1": "2.34",
+  "libcurl.so.4": "2.36",
+  "libmpg123.so.0": "2.34",
+  "libgcc_s.so.1": "2.34",
+  "libSDL2-2.0.so.0": "2.34",
+  "libvorbisfile.so.3": "2.4",
+  "libz.so.1": "2.4",
+  "libasound.so.2": "2.34",
+  "libssl.so.1.1": "2.4",
+  "libvorbis.so.0": "2.29"
+}
