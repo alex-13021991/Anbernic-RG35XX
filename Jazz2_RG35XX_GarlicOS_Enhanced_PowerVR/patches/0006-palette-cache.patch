@@ -1,0 +1,181 @@
+--- a/Sources/nCine/Graphics/RHI/Software/SwTileRenderer.cpp
++++ b/Sources/nCine/Graphics/RHI/Software/SwTileRenderer.cpp
+@@ -50,13 +50,33 @@
+ 			// commands - so SubmitCommand reuses a pooled table instead of rebuilding 256 entries per draw.
+ 			struct PaletteLutKey
+ 			{
+-				const SwTexture* palette;
++				std::uint32_t paletteId;
+ 				std::uint32_t paletteVersion;
+ 				float paletteOffset;
+ 				float tint[4];
+ 				std::int32_t indexByteOffset;
+ 				std::int32_t alphaByteOffset;
+ 			};
++
++			bool SamePaletteKey(const PaletteLutKey& a, const PaletteLutKey& b)
++			{
++				return a.paletteId == b.paletteId && a.paletteVersion == b.paletteVersion &&
++				       a.paletteOffset == b.paletteOffset && a.indexByteOffset == b.indexByteOffset &&
++				       a.alphaByteOffset == b.alphaByteOffset &&
++				       a.tint[0] == b.tint[0] && a.tint[1] == b.tint[1] &&
++				       a.tint[2] == b.tint[2] && a.tint[3] == b.tint[3];
++			}
++
++			// A bounded second-level cache. Commands always reference the flush-local pool,
++			// so replacing a slot cannot invalidate a LUT in use by a queued draw.
++			constexpr unsigned PaletteCacheCapacity = 16;
++			struct CachedPalette {
++				PaletteLutKey key;
++				SwPaletteLut lut;
++			};
++			CachedPalette paletteCache[PaletteCacheCapacity];
++			unsigned paletteCacheSize, nextPaletteSlot;
++			bool paletteCacheEnabled;
+ 
+ 			struct TileState
+ 			{
+@@ -216,7 +236,7 @@
+ 				}
+ 
+ 				PaletteLutKey key;
+-				key.palette = palette;
++				key.paletteId = palette ? palette->GetUniqueId() : 0;
+ 				key.paletteVersion = (palette != nullptr ? palette->GetContentVersion() : 0);
+ 				key.paletteOffset = *reinterpret_cast<const float*>(ctx.fragmentShaderUserData);
+ 				key.tint[0] = ctx.ff.color[0];
+@@ -230,11 +250,7 @@
+ 				// most-recent-first linear scan almost always hits its first entry
+ 				for (std::int32_t i = std::int32_t(g_tile.paletteLutKeys.size()) - 1; i >= 0; i--) {
+ 					const PaletteLutKey& k = g_tile.paletteLutKeys[i];
+-					if (k.palette == key.palette && k.paletteVersion == key.paletteVersion &&
+-					    k.paletteOffset == key.paletteOffset &&
+-					    k.tint[0] == key.tint[0] && k.tint[1] == key.tint[1] &&
+-					    k.tint[2] == key.tint[2] && k.tint[3] == key.tint[3] &&
+-					    k.indexByteOffset == key.indexByteOffset && k.alphaByteOffset == key.alphaByteOffset) {
++					if (SamePaletteKey(k, key)) {
+ 						return i;
+ 					}
+ 				}
+@@ -245,6 +261,16 @@
+ 				// per index everything but the per-pixel source-alpha factor collapses to constants.
+ 				g_tile.paletteLutKeys.push_back(key);
+ 				SwPaletteLut& lut = g_tile.paletteLuts.emplace_back();
++				if (paletteCacheEnabled) {
++					for (unsigned i = 0; i < paletteCacheSize; ++i) {
++						if (SamePaletteKey(paletteCache[i].key, key)) {
++							lut = paletteCache[i].lut;
++							++RgTiming::paletteHits;
++							return std::int32_t(g_tile.paletteLuts.size()) - 1;
++						}
++					}
++				}
++				++RgTiming::paletteBuilds;
+ 				lut.tintAlpha = ctx.ff.color[3];
+ 				lut.indexByteOffset = indexByteOffset;
+ 				lut.alphaByteOffset = alphaByteOffset;
+@@ -272,6 +298,11 @@
+ 					// so this recovers it losslessly; dividing it by 255 at apply time reproduces the exact
+ 					// float the fragment's own sample would produce
+ 					lut.palAlphaByte[i] = std::uint8_t(std::int32_t(color.a * 255.0f + 0.5f));
++				}
++				if (paletteCacheEnabled) {
++					paletteCache[nextPaletteSlot] = {key, lut};
++					nextPaletteSlot = (nextPaletteSlot + 1) % PaletteCacheCapacity;
++					if (paletteCacheSize < PaletteCacheCapacity) ++paletteCacheSize;
+ 				}
+ 				return std::int32_t(g_tile.paletteLuts.size()) - 1;
+ 			}
+@@ -492,6 +523,12 @@
+ 			if (g_tile.initialized) {
+ 				return;
+ 			}
++
++			const char* setting = std::getenv("JAZZ2_PALETTE_CACHE");
++			paletteCacheEnabled = !(setting && std::strcmp(setting, "0") == 0);
++			paletteCacheSize = nextPaletteSlot = 0;
++			std::fprintf(stderr, "PALETTE_CACHE enabled=%d capacity=%u bytes=%zu\n",
++				int(paletteCacheEnabled), PaletteCacheCapacity, sizeof(paletteCache));
+ 
+ #if defined(WITH_THREADS)
+ 			g_tile.shutdownRequested = false;
+--- a/Sources/nCine/Graphics/RHI/Software/SwTexture.cpp
++++ b/Sources/nCine/Graphics/RHI/Software/SwTexture.cpp
+@@ -96,6 +96,8 @@
+ 
+ 	void SwTexture::SetRenderTarget(bool isRenderTarget)
+ 	{
++		// Detaching makes render-target writes visible to the ordinary palette sampler.
++		if (_isRenderTarget && !isRenderTarget) _contentVersion = ++_nextContentVersion;
+ 		_isRenderTarget = isRenderTarget;
+ 		if (isRenderTarget && _format != PixelFormat::Unknown && _bytesPerPixel != 4) {
+ 			// Widen a native R8/RG8 store to RGBA8 (the rasterizer composites 4 bytes per pixel). The texels
+@@ -252,21 +254,29 @@
+ 
+ 	void SwTexture::SetMinFiltering(nCine::SamplerFilter filter)
+ 	{
++		if (_minFilter == filter) return;
+ 		_minFilter = filter;
++		_contentVersion = ++_nextContentVersion;
+ 	}
+ 
+ 	void SwTexture::SetMagFiltering(nCine::SamplerFilter filter)
+ 	{
++		if (_magFilter == filter) return;
+ 		_magFilter = filter;
++		_contentVersion = ++_nextContentVersion;
+ 	}
+ 
+ 	void SwTexture::SetWrap(SamplerWrapping wrap)
+ 	{
++		if (_wrap == wrap) return;
+ 		_wrap = wrap;
++		_contentVersion = ++_nextContentVersion;
+ 	}
+ 
+ 	void SwTexture::SetSwizzle(SwizzleChannel r, SwizzleChannel g, SwizzleChannel b, SwizzleChannel a)
+ 	{
++		if (_swizzle[0] == r && _swizzle[1] == g && _swizzle[2] == b && _swizzle[3] == a) return;
++		_contentVersion = ++_nextContentVersion;
+ 		_swizzle[0] = r;
+ 		_swizzle[1] = g;
+ 		_swizzle[2] = b;
+--- a/Sources/nCine/Backends/RgFrameTiming.h
++++ b/Sources/nCine/Backends/RgFrameTiming.h
+@@ -57,7 +57,10 @@
+     }
+ };
+ 
++inline unsigned paletteHits, paletteBuilds;
++
+ struct Batch {
++    unsigned lutHits = 0, lutBuilds = 0;
+     FrameGroup normal, slow;
+     unsigned frames = 0;
+     unsigned intervals = 0, over25 = 0;
+@@ -85,6 +88,8 @@
+             batch.intervals, batch.over25,
+             batch.intervals ? 100.0 * batch.over25 / batch.intervals : 0.0);
+     }
++    std::fprintf(stderr, "PALETTE_LUT %s n=%u cache_hits=%u builds=%u\n",
++        batch.playing ? "game" : "menu", batch.frames, batch.lutHits, batch.lutBuilds);
+     if (batch.playing) {
+         batch.normal.print("le25");
+         batch.slow.print("gt25");
+@@ -95,6 +100,7 @@
+ inline void beginFrame() {
+     for (auto& value : sample) value = 0;
+     for (auto& value : cpu) value = 0;
++    paletteHits = paletteBuilds = 0;
+     swapReturned = 0;
+     frameStart = now();
+ }
+@@ -123,6 +129,8 @@
+         if (gameplay) (slow ? batch.slow : batch.normal).add(interval);
+     }
+     previousSwap = {swapReturned, cap, width, height, gameplay};
++    batch.lutHits += paletteHits;
++    batch.lutBuilds += paletteBuilds;
+     ++batch.frames;
+     batch.last = end;
+     for (unsigned i = 0; i < Count; ++i) {

@@ -1,0 +1,152 @@
+--- a/Sources/nCine/Backends/RgFrameTiming.h
++++ b/Sources/nCine/Backends/RgFrameTiming.h
+@@ -28,7 +28,37 @@
+ };
+ inline SwapStamp previousSwap;
+ 
++// The first four stages partition cpu_render. TileFlush includes WorkerWait and may
++// run during Draw as well as Finalize. Only the rendering thread writes these timers.
++enum CpuStage { Visit, Queue, Draw, Finalize, TileFlush, WorkerWait, CpuStageCount };
++inline Tick cpu[CpuStageCount]{};
++
++struct FrameGroup {
++    unsigned frames = 0;
++    Tick interval = 0, swap = 0;
++    Tick total[CpuStageCount]{};
++
++    void add(Tick duration) {
++        ++frames;
++        interval += duration;
++        swap += sample[Swap];
++        for (unsigned i = 0; i < CpuStageCount; ++i) total[i] += cpu[i];
++    }
++
++    void print(const char* label) const {
++        if (!frames) return;
++        const double divisor = frames * 1e6;
++        std::fprintf(stderr,
++            "CPU_PROFILE game %s n=%u avg_ms interval=%.3f pre_swap=%.3f swap=%.3f"
++            " visit=%.3f queue=%.3f draw=%.3f finalize=%.3f tile_flush=%.3f worker_wait=%.3f\n",
++            label, frames, interval / divisor, (interval - swap) / divisor, swap / divisor,
++            total[Visit] / divisor, total[Queue] / divisor, total[Draw] / divisor,
++            total[Finalize] / divisor, total[TileFlush] / divisor, total[WorkerWait] / divisor);
++    }
++};
++
+ struct Batch {
++    FrameGroup normal, slow;
+     unsigned frames = 0;
+     unsigned intervals = 0, over25 = 0;
+     unsigned cap = 0;
+@@ -55,16 +85,22 @@
+             batch.intervals, batch.over25,
+             batch.intervals ? 100.0 * batch.over25 / batch.intervals : 0.0);
+     }
++    if (batch.playing) {
++        batch.normal.print("le25");
++        batch.slow.print("gt25");
++    }
+     batch = {};
+ }
+ 
+ inline void beginFrame() {
+     for (auto& value : sample) value = 0;
++    for (auto& value : cpu) value = 0;
+     swapReturned = 0;
+     frameStart = now();
+ }
+ inline void finishFrame(unsigned cap) {
+     const Tick end = now();
++    sample[CpuRender] = cpu[Visit] + cpu[Queue] + cpu[Draw] + cpu[Finalize];
+     Tick rest = end - frameStart;
+     for (unsigned i = 0; i < Other; ++i) rest -= sample[i];
+     sample[Other] = rest;
+@@ -81,7 +117,10 @@
+     if (swapReturned && previousSwap.time && previousSwap.cap == cap &&
+         previousSwap.playing == gameplay && previousSwap.w == width && previousSwap.h == height) {
+         ++batch.intervals;
+-        if (swapReturned - previousSwap.time > 25000000) ++batch.over25;
++        const Tick interval = swapReturned - previousSwap.time;
++        const bool slow = interval > 25000000;
++        if (slow) ++batch.over25;
++        if (gameplay) (slow ? batch.slow : batch.normal).add(interval);
+     }
+     previousSwap = {swapReturned, cap, width, height, gameplay};
+     ++batch.frames;
+--- a/Sources/nCine/Application.cpp
++++ b/Sources/nCine/Application.cpp
+@@ -1017,7 +1017,7 @@
+ #endif
+ 					const auto visitStart = RgTiming::now();
+ 					_screenViewport->Visit();
+-					RgTiming::sample[RgTiming::CpuRender] += RgTiming::now() - visitStart;
++					RgTiming::cpu[RgTiming::Visit] += RgTiming::now() - visitStart;
+ #if defined(NCINE_PROFILING)
+ 					_timings[(std::int32_t)Timings::Visit] = _profileStartTime.secondsSince();
+ #endif
+@@ -1042,10 +1042,12 @@
+ #if defined(NCINE_PROFILING)
+ 					_profileStartTime = TimeStamp::now();
+ #endif
++					const auto queueStart = RgTiming::now();
++					_screenViewport->SortAndCommitQueue();
+ 					const auto drawStart = RgTiming::now();
+-					_screenViewport->SortAndCommitQueue();
++					RgTiming::cpu[RgTiming::Queue] += drawStart - queueStart;
+ 					_screenViewport->Draw();
+-					RgTiming::sample[RgTiming::CpuRender] += RgTiming::now() - drawStart;
++					RgTiming::cpu[RgTiming::Draw] += RgTiming::now() - drawStart;
+ #if defined(NCINE_PROFILING)
+ 					_timings[(std::int32_t)Timings::Draw] = _profileStartTime.secondsSince();
+ #endif
+--- a/Sources/nCine/Backends/SdlGfxDevice.cpp
++++ b/Sources/nCine/Backends/SdlGfxDevice.cpp
+@@ -788,7 +788,7 @@
+ 		RHI::Device::FlushSoftwareRenderer();
+ 		RHI::Device::EndFrame();
+ 		const auto frame = RHI::Device::GetScreenFramebuffer();
+-		RgTiming::sample[RgTiming::CpuRender] += RgTiming::now() - flushStart;
++		RgTiming::cpu[RgTiming::Finalize] += RgTiming::now() - flushStart;
+ 		rgDisplay.present(frame.pixels, frame.width, frame.height, frame.strideBytes);
+ 		return;
+ #endif
+--- a/Sources/nCine/Graphics/RHI/Software/SwTileRenderer.cpp
++++ b/Sources/nCine/Graphics/RHI/Software/SwTileRenderer.cpp
+@@ -1,6 +1,7 @@
+ #if defined(WITH_RHI_SOFTWARE)
+ 
+ #include "SwTileRenderer.h"
++#include "RgFrameTiming.h"
+ #include "SwShaderRuntime.h"	// sw::swTexture / sw::floor / sw::mod, replicated by the palette-LUT builder
+ 
+ #include <Containers/SmallVector.h>
+@@ -866,6 +867,7 @@
+ 				return;
+ 			}
+ 
++			const auto flushStart = RgTiming::now();
+ 			// Fix up the per-command pointers now that submissions are done for this window and neither the
+ 			// command arena nor the LUT pool grows any further, so everything stays stable for every worker:
+ 			// - palette-LUT pool indices resolve into pointers
+@@ -902,11 +904,13 @@
+ 			}
+ 
+ 			// Wait for all workers to finish
++			const auto waitStart = RgTiming::now();
+ 			g_tile.mutex.Lock();
+ 			while (g_tile.workersActive.load(std::memory_order_acquire) > 0) {
+ 				g_tile.workDone.Wait(g_tile.mutex);
+ 			}
+ 			g_tile.mutex.Unlock();
++			RgTiming::cpu[RgTiming::WorkerWait] += RgTiming::now() - waitStart;
+ 
+ 			// Ensure all worker pixel writes are globally visible before the engine moves on to
+ 			// DiscardPending or flipping buffers.
+@@ -920,6 +924,7 @@
+ 
+ 			// Reset for the next frame
+ 			DiscardPending();
++			RgTiming::cpu[RgTiming::TileFlush] += RgTiming::now() - flushStart;
+ 		}
+ 
+ 		void DiscardPending()

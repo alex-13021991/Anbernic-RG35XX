@@ -1,0 +1,209 @@
+--- a/Sources/Main.cpp
++++ b/Sources/Main.cpp
+@@ -1,5 +1,6 @@
+ #include "Main.h"
+ #if defined(JAZZ2_RG35XX)
++#include "RgFrameTiming.h"
+ #include <RgRumble.h>
+ #endif
+ 
+@@ -609,6 +610,7 @@
+ #if defined(JAZZ2_RG35XX)
+     auto* level = runtime_cast<LevelHandler>(_currentHandler.get());
+     bool gameplay = level != nullptr && !level->IsPauseMenuOpen();
++    RgTiming::gameplay = gameplay;
+     std::uint32_t limit = gameplay ? PreferencesCache::MaxFps : 30;
+     if (theApplication().GetAppConfiguration().frameLimit != limit) {
+         theApplication().SetFrameLimit(limit);
+--- a/Sources/nCine/Application.cpp
++++ b/Sources/nCine/Application.cpp
+@@ -1,4 +1,5 @@
+-﻿#include "Application.h"
++﻿#include "RgFrameTiming.h"
++#include "Application.h"
+ 
+ #if defined(DEATH_TARGET_WINDOWS)
+ extern "C"
+@@ -948,6 +949,7 @@
+ 
+ 	void Application::Step()
+ 	{
++		RgTiming::beginFrame();
+ 		_frameTimer->AddFrame();
+ 
+ #if defined(WITH_IMGUI)
+@@ -1013,7 +1015,9 @@
+ #if defined(NCINE_PROFILING)
+ 					_profileStartTime = TimeStamp::now();
+ #endif
++					const auto visitStart = RgTiming::now();
+ 					_screenViewport->Visit();
++					RgTiming::sample[RgTiming::CpuRender] += RgTiming::now() - visitStart;
+ #if defined(NCINE_PROFILING)
+ 					_timings[(std::int32_t)Timings::Visit] = _profileStartTime.secondsSince();
+ #endif
+@@ -1038,8 +1042,10 @@
+ #if defined(NCINE_PROFILING)
+ 					_profileStartTime = TimeStamp::now();
+ #endif
++					const auto drawStart = RgTiming::now();
+ 					_screenViewport->SortAndCommitQueue();
+ 					_screenViewport->Draw();
++					RgTiming::sample[RgTiming::CpuRender] += RgTiming::now() - drawStart;
+ #if defined(NCINE_PROFILING)
+ 					_timings[(std::int32_t)Timings::Draw] = _profileStartTime.secondsSince();
+ #endif
+@@ -1088,6 +1094,7 @@
+ 		}
+ 
+ 		if (_appCfg.frameLimit > 0) {
++			const auto limitStart = RgTiming::now();
+ 			FrameMarkStart("Frame limiting");
+ 			const std::int64_t frameTimeDuration = clock().frequency() / _appCfg.frameLimit;
+ 
+@@ -1145,11 +1152,14 @@
+ 				Thread::Sleep(0);
+ 			}
+ 			FrameMarkEnd("Frame limiting");
+-		}
++			RgTiming::sample[RgTiming::Limit] = RgTiming::now() - limitStart;
++		}
++		RgTiming::finishFrame(_appCfg.frameLimit);
+ 	}
+ 
+ 	void Application::ShutdownCommon()
+ 	{
++		RgTiming::report();
+ 		ZoneScopedC(0x81A861);
+ 		_appEventHandler->OnShutdown();
+ 		LOGI("IAppEventHandler::OnShutdown() invoked");
+--- /dev/null
++++ b/Sources/nCine/Backends/RgFrameTiming.h
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++
++namespace RgTiming {
++using Tick = std::int64_t;
++inline Tick now() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// Only the main thread records these wall-clock intervals. The software worker
++// threads run normally. No extra GPU synchronization is introduced.
++enum Stage { CpuRender, Prepare, Upload, Submit, Swap, Limit, Other, Count };
++inline Tick sample[Count]{};
++inline Tick frameStart;
++inline int width, height;
++inline bool gameplay;
++
++struct Batch {
++    unsigned frames = 0;
++    unsigned cap = 0;
++    int w = 0, h = 0;
++    bool playing = false;
++    Tick first = 0, last = 0;
++    Tick total[Count]{}, peak[Count]{};
++};
++inline Batch batch;
++
++inline void report() {
++    if (!batch.frames) return;
++    const double seconds = static_cast<double>(batch.last - batch.first) / 1e9;
++    if (seconds > 0) {
++        const char* labels[] = {"cpu_render","prepare","upload","submit","swap","limiter","other"};
++        std::fprintf(stderr, "FRAME_MS %s cap=%u %dx%d n=%u sec=%.2f fps=%.2f avg/max",
++            batch.playing ? "game" : "menu", batch.cap, batch.w, batch.h, batch.frames,
++            seconds, batch.frames / seconds);
++        for (unsigned i = 0; i < Count; ++i)
++            std::fprintf(stderr, " %s=%.3f/%.3f", labels[i],
++                static_cast<double>(batch.total[i]) / batch.frames / 1e6,
++                static_cast<double>(batch.peak[i]) / 1e6);
++        std::fputc('\n', stderr);
++    }
++    batch = {};
++}
++
++inline void beginFrame() {
++    for (auto& value : sample) value = 0;
++    frameStart = now();
++}
++inline void finishFrame(unsigned cap) {
++    const Tick end = now();
++    Tick rest = end - frameStart;
++    for (unsigned i = 0; i < Other; ++i) rest -= sample[i];
++    sample[Other] = rest;
++    if (batch.frames && (batch.cap != cap || batch.w != width || batch.h != height ||
++                         batch.playing != gameplay)) report();
++    if (!batch.frames) {
++        batch.first = frameStart;
++        batch.cap = cap;
++        batch.w = width;
++        batch.h = height;
++        batch.playing = gameplay;
++    }
++    ++batch.frames;
++    batch.last = end;
++    for (unsigned i = 0; i < Count; ++i) {
++        batch.total[i] += sample[i];
++        if (sample[i] > batch.peak[i]) batch.peak[i] = sample[i];
++    }
++    if (end - batch.first >= 3000000000LL) report();
++}
++}
+--- a/Sources/nCine/Backends/RgPowerVrPresent.h
++++ b/Sources/nCine/Backends/RgPowerVrPresent.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #pragma once
++#include "RgFrameTiming.h"
+ #include <SDL.h>
+ #include <GLES2/gl2.h>
+ #include <cstdio>
+@@ -105,6 +106,9 @@
+     void present(const void* pixels, int width, int height, int stride) {
+         if (!pixels || width <= 0 || height <= 0) return;
+         if (stride < width * 2) fail("upload", "invalid RGB565 stride");
++        RgTiming::width = width;
++        RgTiming::height = height;
++        const auto prepareStart = RgTiming::now();
+         if (textureWidth != width || textureHeight != height) {
+             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB,
+                          GL_UNSIGNED_SHORT_5_6_5, nullptr);
+@@ -121,11 +125,18 @@
+                             static_cast<const unsigned char*>(pixels) + y * stride, width * 2);
+             pixels = packed.data();
+         }
++        const auto uploadStart = RgTiming::now();
++        RgTiming::sample[RgTiming::Prepare] = uploadStart - prepareStart;
+         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, pixels);
++        const auto submitStart = RgTiming::now();
++        RgTiming::sample[RgTiming::Upload] = submitStart - uploadStart;
+         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         checkGL("upload/draw");
+         SDL_ClearError();
++        const auto swapStart = RgTiming::now();
++        RgTiming::sample[RgTiming::Submit] = swapStart - submitStart;
+         SDL_GL_SwapWindow(window);
++        RgTiming::sample[RgTiming::Swap] = RgTiming::now() - swapStart;
+         if (*SDL_GetError()) fail("SDL_GL_SwapWindow", SDL_GetError());
+     }
+     void close() {
+--- a/Sources/nCine/Backends/SdlGfxDevice.cpp
++++ b/Sources/nCine/Backends/SdlGfxDevice.cpp
+@@ -784,9 +784,11 @@
+ 	void SdlGfxDevice::presentSoftware()
+ 	{
+ #if defined(JAZZ2_RG35XX)
++		const auto flushStart = RgTiming::now();
+ 		RHI::Device::FlushSoftwareRenderer();
+ 		RHI::Device::EndFrame();
+ 		const auto frame = RHI::Device::GetScreenFramebuffer();
++		RgTiming::sample[RgTiming::CpuRender] += RgTiming::now() - flushStart;
+ 		rgDisplay.present(frame.pixels, frame.width, frame.height, frame.strideBytes);
+ 		return;
+ #endif

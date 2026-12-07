@@ -1,0 +1,13 @@
+--- a/Sources/nCine/Application.cpp
++++ b/Sources/nCine/Application.cpp
+@@ -1093,7 +1093,9 @@
+ 			TracyGpuCollect;
+ 		}
+ 
+-		if (_appCfg.frameLimit > 0) {
++		// The hybrid presenter requires swap interval 1. Let the LCD pace 60 FPS gameplay.
++		const bool useDisplayPacing = RgTiming::gameplay && _appCfg.frameLimit == 60;
++		if (_appCfg.frameLimit > 0 && !useDisplayPacing) {
+ 			const auto limitStart = RgTiming::now();
+ 			FrameMarkStart("Frame limiting");
+ 			const std::int64_t frameTimeDuration = clock().frequency() / _appCfg.frameLimit;

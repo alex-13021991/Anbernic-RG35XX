@@ -1,0 +1,107 @@
+--- a/Sources/nCine/Graphics/RHI/Software/SwTileRenderer.cpp
++++ b/Sources/nCine/Graphics/RHI/Software/SwTileRenderer.cpp
+@@ -13,6 +13,8 @@
+ #include <atomic>
+ #include <cfloat>
+ #include <cstring>
++#include <cstdlib>
++#include <cstdio>
+ 
+ using namespace Death::Containers;
+ 
+@@ -512,10 +514,17 @@
+ 			// Small machines keep at least the 3 workers the tile renderer always used there.
+ 			const std::int32_t logicalCpus = static_cast<std::int32_t>(Thread::GetProcessorCount());
+ 			const std::int32_t reservedCpus = std::max(2, logicalCpus / 4);
+-			const std::int32_t numWorkers = std::clamp(
++			std::int32_t numWorkers = std::clamp(
+ 				logicalCpus - 1 - reservedCpus,
+ 				std::min(3, logicalCpus - 1),
+ 				static_cast<std::int32_t>(TileState::MaxWorkers));
++#if defined(JAZZ2_RG35XX)
++			const char* requested = std::getenv("JAZZ2_TILE_WORKERS");
++			if (requested && std::strcmp(requested, "2") == 0)
++				numWorkers = 2;
++			else if (requested && std::strcmp(requested, "3") == 0)
++				numWorkers = 3;
++#endif
+ #endif
+ 
+ 			for (std::int32_t i = 0; i < numWorkers; i++) {
+@@ -526,6 +535,10 @@
+ 					g_tile.numSpawnedWorkers++;
+ 				}
+ 			}
++#if defined(JAZZ2_RG35XX)
++			std::fprintf(stderr, "TILE_WORKERS target=%d started=%d logical_cpus=%d\n",
++				numWorkers, g_tile.numSpawnedWorkers, logicalCpus);
++#endif
+ #endif
+ 			g_tile.initialized = true;
+ 			g_tile.fbWidth = 0;
+--- a/Sources/nCine/Backends/RgFrameTiming.h
++++ b/Sources/nCine/Backends/RgFrameTiming.h
+@@ -18,9 +18,19 @@
+ inline Tick frameStart;
+ inline int width, height;
+ inline bool gameplay;
++inline Tick swapReturned;
++
++struct SwapStamp {
++    Tick time = 0;
++    unsigned cap = 0;
++    int w = 0, h = 0;
++    bool playing = false;
++};
++inline SwapStamp previousSwap;
+ 
+ struct Batch {
+     unsigned frames = 0;
++    unsigned intervals = 0, over25 = 0;
+     unsigned cap = 0;
+     int w = 0, h = 0;
+     bool playing = false;
+@@ -41,13 +51,16 @@
+             std::fprintf(stderr, " %s=%.3f/%.3f", labels[i],
+                 static_cast<double>(batch.total[i]) / batch.frames / 1e6,
+                 static_cast<double>(batch.peak[i]) / 1e6);
+-        std::fputc('\n', stderr);
++        std::fprintf(stderr, " swap_intervals=%u over25=%u over25_pct=%.2f\n",
++            batch.intervals, batch.over25,
++            batch.intervals ? 100.0 * batch.over25 / batch.intervals : 0.0);
+     }
+     batch = {};
+ }
+ 
+ inline void beginFrame() {
+     for (auto& value : sample) value = 0;
++    swapReturned = 0;
+     frameStart = now();
+ }
+ inline void finishFrame(unsigned cap) {
+@@ -64,6 +77,13 @@
+         batch.h = height;
+         batch.playing = gameplay;
+     }
++    // Keep the interval across periodic reports, but exclude menu/cap/size transitions.
++    if (swapReturned && previousSwap.time && previousSwap.cap == cap &&
++        previousSwap.playing == gameplay && previousSwap.w == width && previousSwap.h == height) {
++        ++batch.intervals;
++        if (swapReturned - previousSwap.time > 25000000) ++batch.over25;
++    }
++    previousSwap = {swapReturned, cap, width, height, gameplay};
+     ++batch.frames;
+     batch.last = end;
+     for (unsigned i = 0; i < Count; ++i) {
+--- a/Sources/nCine/Backends/RgPowerVrPresent.h
++++ b/Sources/nCine/Backends/RgPowerVrPresent.h
+@@ -136,7 +136,8 @@
+         const auto swapStart = RgTiming::now();
+         RgTiming::sample[RgTiming::Submit] = swapStart - submitStart;
+         SDL_GL_SwapWindow(window);
+-        RgTiming::sample[RgTiming::Swap] = RgTiming::now() - swapStart;
++        RgTiming::swapReturned = RgTiming::now();
++        RgTiming::sample[RgTiming::Swap] = RgTiming::swapReturned - swapStart;
+         if (*SDL_GetError()) fail("SDL_GL_SwapWindow", SDL_GetError());
+     }
+     void close() {
